@@ -15,6 +15,7 @@ docs/
 backlog/
 scripts/
 *.egg-info/
+build/
 infra/
 local.settings*.json
 .mcp.json
