@@ -2,6 +2,10 @@
 
 This document specifies the exact Azure setup required before deploying Podcaster, and the runbook to execute deployment.
 
+For the configuration-preserving three-image/seven-workload CVE rollout, use
+[Container image-only security release](container-cve-release.md). Do not run
+full-stack reconciliation to replace images on the existing protected deployment.
+
 > **Architecture:** Podcaster uses an **ACA-only** (Azure Container Apps) architecture
 > as of PR #112. The Function App was removed. All resources deploy to **eastus2**
 > (required for `gpt-4o-mini-tts` model availability). See `docs/architecture.md` for

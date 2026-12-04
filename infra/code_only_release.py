@@ -67,7 +67,7 @@ def cli_json(args):
 
 
 def resource_url(target):
-    kind = "containerApps" if target == "api" else "jobs"
+    kind = "containerApps" if target in ("api", "ui") else "jobs"
     return (
         "https://management.azure.com/subscriptions/"
         f"{SUBSCRIPTION}/resourceGroups/{GROUP}/providers/Microsoft.App/"
@@ -98,7 +98,8 @@ def retry_delay(headers):
 
 
 class Arm:
-    def __init__(self):
+    def __init__(self, targets=TARGETS):
+        self.targets = targets
         self.token = cli_json(
             ["account", "get-access-token", "--resource", "https://management.azure.com/"]
         )["accessToken"]
@@ -169,7 +170,7 @@ class Arm:
             raise RuntimeError(f"ARM {method} failed HTTP {error.code}; body withheld") from None
 
     def snapshots(self):
-        return {target: self.request("GET", resource_url(target)) for target in TARGETS}
+        return {target: self.request("GET", resource_url(target)) for target in self.targets}
 
 
 def protected(resource):
@@ -198,7 +199,7 @@ def images(resource):
 def require_unchanged(expected, observed):
     changed = [
         target
-        for target in TARGETS
+        for target in expected
         if protected(expected[target]) != protected(observed[target])
         or images(expected[target]) != images(observed[target])
     ]
@@ -215,11 +216,11 @@ def check_holds(snapshot):
         for key, value in expected.items():
             if values.get(key) != value:
                 raise RuntimeError("Held configuration mismatch: " + target + "/" + key)
-    for target in TARGETS:
+    for target in snapshot:
         resource = snapshot[target]
         if resource["properties"]["provisioningState"] != "Succeeded":
             raise RuntimeError("Resource not ready: " + target)
-        if target != "api":
+        if target not in ("api", "ui"):
             trigger = resource["properties"]["configuration"]["triggerType"]
             if trigger != ("Schedule" if target == "dsched" else "Event"):
                 raise RuntimeError("Unexpected trigger: " + target)
@@ -244,7 +245,7 @@ def evidence(snapshot, **extra):
                 "revision": snapshot[target]["properties"].get("latestReadyRevisionName"),
                 "holds": HOLDS.get(target, {}),
             }
-            for target in TARGETS
+            for target in snapshot
         ],
     }
 
@@ -279,11 +280,11 @@ def wait_ready(arm, target, expected_image):
     raise RuntimeError("Deployment timeout: " + target)
 
 
-def require_api_health(expected_image):
+def require_api_health(expected_image, target="api"):
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         revisions = cli_json(
-            ["containerapp", "revision", "list", "-g", GROUP, "-n", PREFIX + "api"]
+            ["containerapp", "revision", "list", "-g", GROUP, "-n", PREFIX + target]
         )
         if time.monotonic() >= deadline:
             break
@@ -300,7 +301,9 @@ def require_api_health(expected_image):
         if len(healthy) == 1:
             return healthy[0]["name"]
         time.sleep(min(5, max(0, deadline - time.monotonic())))
-    raise RuntimeError("New API image does not have one healthy 100% traffic revision")
+    raise RuntimeError(
+        "New " + target.upper() + " image does not have one healthy 100% traffic revision"
+    )
 
 
 def release(arm, api_image, worker_image, apply=False, sleep=time.sleep):

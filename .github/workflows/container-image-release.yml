@@ -1,0 +1,73 @@
+name: Container image-only release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: 'Exact Hermes-reviewed source/procedure SHA, matching this dispatch revision'
+        required: true
+        type: string
+      api_digest:
+        description: 'Independently attested, scanned API sha256 digest'
+        required: true
+        type: string
+      worker_digest:
+        description: 'Independently attested, scanned synthesis sha256 digest (five workers)'
+        required: true
+        type: string
+      ui_digest:
+        description: 'Independently attested, scanned UI sha256 digest'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/reusable-ci.yml
+    permissions:
+      contents: read
+
+  deploy:
+    needs: ci
+    runs-on: ubuntu-latest
+    environment: prod
+    timeout-minutes: 60
+    concurrency:
+      group: prod-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout exact reviewed procedure and source
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify source matches dispatch revision
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$SOURCE_COMMIT" = "$GITHUB_SHA"
+      - name: Azure login with existing production identity
+        uses: azure/login@93381592711f247e165c389ebb30b596c84cdc48
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Preserve configuration and release seven immutable images
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          API_DIGEST: ${{ inputs.api_digest }}
+          WORKER_DIGEST: ${{ inputs.worker_digest }}
+          UI_DIGEST: ${{ inputs.ui_digest }}
+        run: |
+          set -euo pipefail
+          python3 infra/container_image_release.py \
+            --source-commit "$SOURCE_COMMIT" \
+            --api-digest "$API_DIGEST" --worker-digest "$WORKER_DIGEST" \
+            --ui-digest "$UI_DIGEST" --apply

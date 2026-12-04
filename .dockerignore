@@ -5,6 +5,7 @@
 .venv/
 .python_packages/
 .pytest_cache/
+.test-artifacts*/
 .ralph/
 .squad/
 .copilot/
@@ -14,6 +15,7 @@ docs/
 backlog/
 scripts/
 *.egg-info/
+build/
 infra/
 local.settings*.json
 .mcp.json

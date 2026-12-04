@@ -15,7 +15,9 @@ COPY . .
 RUN npm run build
 
 # --- runtime stage ---
-FROM nginxinc/nginx-unprivileged:1.31-alpine@sha256:d9083fe47768377ef55dedafd67d4da7c2f2bc2bece7554954f29359deb0dce9
+# The publisher moved from nginxinc to nginx at 1.31.7. 1.31.10 includes
+# the HTTP/2 use-after-free fix for CVE-2026-123633 (fixed in 1.31.9).
+FROM nginx/nginx-unprivileged:1.31.10-alpine@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a
 
 USER root
 
