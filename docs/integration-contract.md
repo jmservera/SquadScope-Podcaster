@@ -421,7 +421,7 @@ establish a supported safe preparation/publication route for these jobs or
 implement that later review. Video/provider mutation therefore remains blocked;
 generic `/api/review` approval, `publish_on_approval`, and a configured video target
 do not unblock it. Existing unrelated legacy publication behavior is unchanged.
-The manual video enqueue endpoint returns `409` for these jobs, and the direct video
+The manual video enqueue endpoint returns `409` for other exact-script jobs, and the direct video
 worker rejects any missing/invalid completed-media proof before creating scratch
 stores, clip clients, or mutable budgets. Exact-reviewed completed audio can be
 prepared privately on the ordinary video queue; neither that queue nor an
@@ -429,32 +429,214 @@ approved script enables a provider upload.
 
 ### Private-only expired video attempt continuation (W44/W45 originals)
 
-The manually enqueued exact-script video endpoint still returns `409`. A separate
-`POST /api/jobs/{job_id}/video/private-recovery` boundary requires both normal
-API authentication and the independently configured
-`X-Video-Recovery-Operator-Key` (`PODCASTER_VIDEO_RECOVERY_OPERATOR_KEY`).
-Without that key configured the boundary is disabled. The request names the
-original job in the path and provides `week`, `publish_run_id`,
-`article_sha256`, `manifest_sha256`, `audio_sha256`, and a nonempty
-`inventory_reference` for the owner-visible provider inventory. Only
+For the owner's scoped private-only directive dated 2026-11-05, the existing
+authenticated `POST /api/jobs/{job_id}/video/generate` route admits only
 `podcast-2026-W44-00bc06dfb6e2` (11,664,239-byte MP3) and
-`podcast-2026-W45-9798e93edc06` (12,170,805-byte MP3) are eligible,
-and only after exact review/script/completed-claim/WAV/MP3 revalidation and
-expiry of their first durable video attempt. Later unknown-claim or placeholder
-jobs cannot enter this route. This is **private video preparation only**.
+`podcast-2026-W45-9798e93edc06` (12,170,805-byte MP3),
+and only after exact four-field publication identity, review/script/completed-claim/
+WAV/MP3 bytes and SHA revalidation and expiry of the first durable video attempt.
+Later unknown-claim or placeholder jobs cannot enter. Authentication grants no
+general recovery role: the operation scope is fixed server-side to one epoch per
+original identity, except the exact bounded W44 successor described below.
+Caller-supplied inventory/approval strings have no authority.
+The development auth-disabled mode cannot admit these jobs. The former
+`/video/private-recovery` operator and dispatch endpoints are removed. Provider
+inventory is deferred only for private rendering, not evidence that it occurred.
 
 Reservation atomically records an epoch and pending dispatch in the original
-manifest. When the operator key is configured, the API reconciles pending
-dispatches at startup and every 60 seconds; if the queue backend is unavailable,
+manifest. Without a Vault/operator key, the API reconciles only already-authorized pending
+dispatches at startup and every 60 seconds. Queue/storage construction and
+reconciliation run together off the API event loop, keeping startup and health
+checks responsive during slow storage initialization. If the queue backend is unavailable,
 the intent remains pending until it can be sent or its deadline expires. Expired,
 unselected epochs are made terminal rather than re-enqueued. An authenticated
-operator can also reconcile the same intent with
-`POST /api/jobs/{job_id}/video/private-recovery/{epoch_id}/dispatch`;
+caller can retry the same `/video/generate` request;
 repeated sends carry the same epoch identity and cannot extend its deadline.
 Old ordinary messages are fenced; a recovery epoch uses its own clip namespace
 and immutable MP4/held-outbox candidate paths. Only one candidate selected by
 the original manifest's CAS is authoritative; readers verify both its original
 reviewed-media proof and persisted private MP4 digest. Candidates alone are inert.
+
+#### Exact W44 successor disposition (2026-11-06)
+
+The coordinator's explicit disposition under the owner's actual 14:02 instruction
+permits **one** successor to W44 epoch `29080a3a502d40729a59e7eb440b3681`,
+not a generic retry or a new owner message. W45 remains first-epoch-only; the
+later 18:52 owner instruction permits its independent private execution after
+the diagnosed correction is deployed and shared-capacity conflicts are excluded.
+The same authenticated route takes no new authority-bearing arguments.
+Only the exact W44 original and original MP3 SHA256
+`5933fdecc6c76d80c81e2c845206fd0655a983713c2b20f204377ac3823153c1`
+can enter. Full review/script/completed-claim/WAV/MP3 proof and identity-wide provider
+quietness are freshly revalidated inside the manifest CAS.
+
+Admission additionally reads the fixed **private storage operator channel**
+`jobs/podcast-2026-W44-00bc06dfb6e2/video-recovery/29080a3a502d40729a59e7eb440b3681/quiescence.json`.
+No API endpoint writes this document and no request field supplies its path,
+contents, retry token or approval. An API-key holder cannot manufacture it.
+Existing privileged storage operators are inside this trust boundary; this is
+an operational attestation, not cryptographic proof of worker absence or owner identity.
+Do not grant new storage permissions, create infrastructure or use public access.
+
+The release operator must obtain fresh complete execution/native-redelivery and
+replica inventories plus authoritative retained termination receipts before writing
+the attestation through existing private storage access. A 404, missing replica,
+partial listing or unknown queue/native retry state is **not** termination proof.
+The document schema is `w44-successor-quiescence-v1`; it binds `job_id`,
+`predecessor_epoch_id`, `coordinator_disposition`
+(`coordinator-w44-single-successor-disposition-20261106-140213`), `proof_sha256`,
+SHA256 of canonical predecessor JSON (`predecessor_sha256`), and SHA256 of the
+unchanged historical budget bytes (`historical_budget_sha256`). `observed_at`
+must be after the predecessor's deadline and no more than 120 seconds old at CAS.
+Each reservation callback, including every conditional-write retry, samples the
+live clock after all proof and attestation storage reads; request-start time is
+not admission time. Stale or future-dated evidence denies reservation without
+changing the ledger. The successful callback sets the new start and fixed
+deadline; later reconciliation never moves either timestamp.
+`execution_inventory_complete`, `native_redeliveries_accounted` and
+`competing_writer_absent` must all be true, backed by actual observations, not guessed.
+`executions` contains unique `name`, terminal `status` (`Failed`, `Succeeded` or
+`Stopped`), `replica_inventory_complete: true`, and nonempty `replicas` with
+`name`, integer `exit_code`, and `finished_at`. Include both known executions
+`podcaster-yqabcnkm2junu-video-98kpp` (both known replicas `9rmfj`, `9c562`) and
+`podcaster-yqabcnkm2junu-video-zb8dm`, plus every newly discovered execution/retry.
+Unknown evidence fails closed; do not generate true booleans from absence.
+
+The original terminal epoch is never reset. The successor records its predecessor,
+the complete attestation and prior runner/terminal/timing audit; old ledger,
+historical budget and abandoned candidate evidence remain preserved. A single
+manifest CAS appends at most one successor with a new fixed 5100-second deadline
+persisted once. Concurrent/repeated calls reconcile that same successor; terminal,
+expired or unknown successors cannot become a third epoch except under the exact
+diagnosed final disposition below. Existing old-writer,
+selection and identity-wide provider fences still apply across both epochs.
+
+#### Diagnosed final W44 disposition (2026-11-06 22:12)
+
+The original epoch and its authorized successor
+`f6460bef50d9440099e30df5c84d8a66` were both consumed and naturally terminal
+(`deadline_elapsed`), without selected media. Their clocks cannot be reused.
+Under the actual owner's 18:52 diagnosis/fix/run instruction, the coordinator
+recorded `coordinator-w44-diagnosed-final-epoch-disposition-20261106-221215`.
+Independent scope review conditionally accepted that interpretation; this is
+**not a new owner message**, caller approval, or a global deadline extension.
+The historical failing storage verb/request ID remain unknown. The deployed
+strong-ETag verified-original cache, shared bounded request/token/retry deadline,
+checkpoint validation, editor renewal and durable terminalization were exercised
+by the successful W45 private render. This supports mitigation, not a guarantee.
+
+Exactly one final epoch is permitted for the same W44 original: **three total,
+never a fourth**. W45 and other identities are unchanged. Admission uses only the
+existing authenticated route, and validates the original full proof
+`8c3b1ce8e0273de7c54e743688ee3490845fe5a062dad1e5fe6f6a521afac96f`,
+original MP3 digest above and unchanged historical budget SHA256
+`d1244992060e7f7d47949c3dc4d625e3ad1cbf4da45ac6102a4836c65b9197ec`.
+Both exact ordered predecessors must retain their identities, original authority,
+proof, fixed 5100-second clocks, terminal reasons, and the successor's binding to
+the first predecessor. Existing history, failures, claims, media and receipts are
+preserved rather than rewritten.
+
+The same trusted private storage operator channel is reused at
+`jobs/podcast-2026-W44-00bc06dfb6e2/video-recovery/f6460bef50d9440099e30df5c84d8a66/quiescence.json`;
+no new key, route, service, infrastructure or caller-controlled evidence is added.
+Use schema `w44-final-quiescence-v1`, the new disposition above and latest
+`predecessor_epoch_id`. All earlier attestation fields/termination receipt checks
+apply. Additionally:
+
+* `ledger_sha256` hashes canonical current `generation.video_recovery`;
+  `predecessor_epochs_sha256` hashes its complete ordered `epochs` list.
+  `predecessor_sha256` binds the latest predecessor. Changes during CAS require
+  new evidence; old evidence cannot authorize another epoch.
+* `editor_authority_absent` and `shared_capacity_conflict_absent` must be true,
+  backed by fresh actual checks including scratch editor leases and shared work.
+  Both persisted epoch leases must also be expired at observation time.
+* `epoch_execution_inventories` has exactly the two predecessor IDs as keys.
+  Each value contains `native_redeliveries_accounted: true`,
+  `recorder_inventory_complete: true`, and nonempty `video` and `recorder`
+  execution-name lists. Every listed execution requires complete actual replica
+  exit receipts in `executions`; every receipt must be inventoried exactly once.
+  Include known successor executions `podcaster-yqabcnkm2junu-video-f6rll` and
+  `podcaster-yqabcnkm2junu-video-mjn7b`, all prior known workers, and every
+  discovered recorder/native retry. Missing retained evidence is not an exit.
+  The known original video executions must belong to the original inventory,
+  and both known successor executions to the successor inventory. Required
+  successor replica suffixes are `ncgdn`/`k7fw6` and `7mflp`/`zsxkn`, respectively;
+  declaring inventory complete cannot substitute for any known receipt.
+* Every replica `finished_at` must be at or after its **own persisted epoch's**
+  `started_at_utc`, not merely the original epoch's start or the new request time,
+  and at or before `observed_at`. Equal start/finish is valid, including failures.
+  Timestamps use UTC RFC3339 (`T`, `Z` or `+00:00`); naive, noncanonical and
+  future evidence is rejected. Azure fractional-second precision is compared
+  exactly rather than truncated to Python microseconds. The current manifest
+  and all receipt associations are revalidated on every CAS callback.
+
+Freshness is checked with the real clock after storage reads on **every** CAS
+callback: observation must follow the latest deadline and be between 0 and 120
+seconds old. Reservation appends one new epoch; retries, pending-send startup
+reconciliation and worker reclaim use that same epoch and never reset its fixed
+5100-second hard/3300-second render/1500-second fallback clocks. Selection and
+identity-wide provider holds remain unchanged; original validated audio is reused,
+never synthesized. No provider upload or public promotion is authorized.
+
+Source approval/merge alone is not runtime admission. Exact-source image proofs,
+reviewed protected deployment, independent preservation/health checks and **fresh**
+runtime originals/holds/complete worker exits/editor/capacity observations remain
+required before the operator writes the attestation and requests one admission.
+An owner objection or failed scope condition stops admission; do not fabricate
+consent. The source milestone itself performs no admission.
+
+#### Live editor authority and finite composition
+
+Queue visibility is not editor authority. During media subprocess work the runner
+explicitly renews only its still-live, same-execution editor CAS lease and records
+the committed expiry in its still-current downstream claim. These operations are
+serialized with queue/epoch/downstream renewal. Neither expiry nor terminal claims
+can be revived; no stage deadline or epoch deadline changes. Queue heartbeat failure
+is checked during subprocess execution; editor/downstream authority is checked at
+most 30 seconds apart. Worker and final-validation callbacks share one finite
+20-second bound across lock wait and cancellable storage operations, shortened by
+the remaining render budget. Concurrent workers recheck the renewal throttle
+inside the lock and publish successful authority before unlocking; followers still
+verify the current fence. Final validation forces a fresh renewal through that
+same bounded path. Returned budgets are recomputed after all waits, and any lost
+authority is latched so other workers cancel rather than reuse an earlier success.
+Recovery uses the current heartbeat-confirmed queue visibility, not the original
+dequeue's superseded expiry. A stale cached visibility bound triggers a bounded
+current-owner/epoch/editor check before renewal, never revival of an expired
+current claim. Queue network renewal runs outside the downstream authority lock;
+committing the returned receipt and epoch/downstream authority remains serialized,
+so a slow queue response cannot block selection while waiting for selection itself.
+Loss stops the specifically owned process tree and discards
+partial output. All compose commands use the original render-stage budget
+(3300 seconds from epoch start), leaving the existing downstream reserves intact.
+Full decode also has a finite remaining-lifecycle bound and live cancellation.
+
+Internally canonical content and the already encoded canonical outro crossfade now
+receive silent audio using video stream copy, avoiding two redundant full-length
+lossy canonical encodes. Intro/outro normalization, actual xfade, DOG, quality/CRF,
+resolution, profile, sole original podcast audio and full-decode promotion gates
+are unchanged. Arbitrary external canonicalization callers still re-encode.
+
+`media stage=... resource_sample=...` logs provide elapsed time, child-process CPU,
+sampled read/write bytes and chars, output size and available ffmpeg frames/fps.
+Samples are process-local lower bounds, not Python-parent CPU, exact I/O wait or
+proof that production completes in budget. A finite offline 1080p synthetic control:
+
+```bash
+PYTHONPATH=. python scripts/benchmark_video_canonical_mux.py \
+  --work-dir .scratch/canonical-benchmark --seconds 12
+```
+
+The benchmark preserves production preset/CRF and caps each operation at 240 seconds,
+compares video packet hashes, verifies stream properties and completely decodes both
+outputs. It uses no provider, network or TTS, and does not certify full W44 wall time.
+
+The 2026-11-06 local 12-second moving 1080p/30fps control, restricted to four CPUs,
+measured legacy encode 14.729 seconds / 50.87 sampled child CPU seconds versus
+stream copy 0.134 seconds / 0.11 CPU seconds, with approximately 20 MB written in
+each case. Identical encoded video hash and both complete decodes passed.
+This isolates substantial redundant CPU work; cached reads and sampled counters
+cannot establish production disk wait or predict the full episode's wall time.
 Prior, ambiguous, or corrupt video provider evidence blocks replay. This release
 has **no transition from held private output to provider dispatch**, including
 Spotify draft or unlisted YouTube. A completed MP4, an inventory reference, or
