@@ -17,6 +17,12 @@ from typing import Any, Callable, Iterable, Mapping
 
 from podcaster.publication_state import PublicationIdentity
 from podcaster.storage import StorageBackend
+from podcaster.video.owner_release import (
+    OWNER_RELEASE_OWNER,
+    owner_release_evidence,
+    owner_release_matches_selected,
+    owner_release_record_is_valid,
+)
 
 OUTBOX_SCHEMA_VERSION = "squadscope-podcaster-distribution-outbox-v1"
 OUTBOX_PREFIX = "distribution-outbox"
@@ -102,6 +108,18 @@ _UNSAFE_KEY = re.compile(
     r"(authorization|bearer|cookie|credential|secret|token_value|signed.?url|body|content)",
     re.IGNORECASE,
 )
+_OWNER_RELEASE_EVIDENCE_FIELDS = frozenset(
+    {
+        "schema_version",
+        "source",
+        "owner",
+        "authorized_at",
+        "publication_identity",
+        "selected_artifact",
+        "canonical_artifact",
+        "publication_metadata_sha256",
+    }
+)
 
 
 class DistributionOutboxError(RuntimeError):
@@ -112,12 +130,20 @@ class OutboxConflictError(DistributionOutboxError):
     """Raised when an existing logical item conflicts with a new enqueue."""
 
 
+class MediaReviewRequiredError(DistributionOutboxError):
+    """Private prepared media cannot be claimed before its separate human review."""
+
+
 class StaleClaimError(DistributionOutboxError):
     """Raised when a stale or non-owning worker attempts a fenced write."""
 
 
 class LeaseBudgetError(DistributionOutboxError):
     """Raised when insufficient lease remains for mutation and receipt persistence."""
+
+
+class MutationIntentExpiredError(DistributionOutboxError):
+    """Raised when an owner-authorized mutation deadline expires before intent I/O."""
 
 
 class UnsafeOutboxValueError(DistributionOutboxError):
@@ -179,7 +205,11 @@ def _require_token(name: str, value: str) -> str:
 
 
 def _safe_value(value: Any, *, key: str = "") -> Any:
-    if key and _UNSAFE_KEY.search(key):
+    if key == "owner_release_authorization" and (
+        type(value) is not dict or set(value) != _OWNER_RELEASE_EVIDENCE_FIELDS
+    ):
+        raise UnsafeOutboxValueError("owner release authorization evidence is malformed")
+    if key and _UNSAFE_KEY.search(key) and key != "owner_release_authorization":
         raise UnsafeOutboxValueError(f"unsafe durable field: {key}")
     if value is None or isinstance(value, (bool, int, float)):
         return value
@@ -1318,6 +1348,71 @@ def provider_approval_is_valid(
     )
 
 
+def media_review_allows_distribution(document: Mapping[str, Any]) -> bool:
+    """Keep normal jobs unchanged; exact-script media must retain its actual binding."""
+    identity = document.get("publication_identity")
+    job_id = identity.get("accepted_job_id") if isinstance(identity, Mapping) else None
+    from podcaster.video.recovery import private_original
+
+    if private_original(job_id):
+        providers = document.get("providers")
+        if not isinstance(providers, Mapping) or set(providers) != {"youtube"}:
+            return False
+        review = document.get("media_review")
+        if not isinstance(review, Mapping) or review.get("status") != "pending":
+            return False
+        return owner_release_record_is_valid(document)
+    if "media_review" not in document:
+        return True
+    review = document.get("media_review")
+    if not isinstance(review, Mapping):
+        return False
+    binding = review.get("binding")
+    return bool(
+        review.get("status") == "approved"
+        and isinstance(binding, Mapping)
+        and binding.get("decision") == "approved"
+        and binding.get("checks_confirmed") is True
+        and binding.get("outbox_id") == document.get("outbox_id")
+        and binding.get("accepted_job_id")
+        == document.get("publication_identity", {}).get("accepted_job_id")
+        and binding.get("publication_digest") == document.get("publication_digest")
+        and binding.get("artifact_sha256") == document.get("artifact", {}).get("sha256")
+        and binding.get("destination_sha256") == media_destination_sha256(document)
+        and binding in review.get("audit_trail", [])
+        and all(
+            provider_approval_is_valid(document, provider) for provider in document["providers"]
+        )
+    )
+
+
+def owner_release_allows_distribution(document: Mapping[str, Any], storage: StorageBackend) -> bool:
+    """Require both durable owner evidence and the currently selected verified bytes."""
+    identity = document.get("publication_identity")
+    job_id = identity.get("accepted_job_id") if isinstance(identity, Mapping) else None
+    from podcaster.video.recovery import private_original
+
+    if not private_original(job_id):
+        return media_review_allows_distribution(document)
+    if not media_review_allows_distribution(document):
+        return False
+    return owner_release_matches_selected(document, storage)
+
+
+def media_destination_sha256(document: Mapping[str, Any]) -> str:
+    return hashlib.sha256(
+        _canonical_json_bytes(
+            {
+                "objectives": document["provider_objectives"],
+                "contexts": {
+                    provider: leg.get("context") for provider, leg in document["providers"].items()
+                },
+                "artifact": document["artifact"],
+            }
+        )
+    ).hexdigest()
+
+
 def _attempt_event(attempt: dict[str, Any], state: str, at: str, **details: Any) -> None:
     event = {
         "sequence": len(attempt["events"]) + 1,
@@ -1331,6 +1426,18 @@ def _attempt_event(attempt: dict[str, Any], state: str, at: str, **details: Any)
 
 
 def _ensure_truth_fields(document: dict[str, Any]) -> None:
+    for field in ("attempts", "recovery_authz"):
+        if field in document and (
+            not isinstance(document[field], list)
+            or any(not isinstance(item, dict) for item in document[field])
+        ):
+            raise DistributionOutboxError(f"outbox {field} collection is malformed")
+    for attempt in document.get("attempts", []):
+        if not isinstance(attempt.get("attempt_id"), str) or not attempt["attempt_id"]:
+            raise DistributionOutboxError("outbox attempt identity is malformed")
+    for field in ("canonical_artifact", "weekly_aggregation", "enqueue"):
+        if field in document and not isinstance(document[field], dict):
+            raise DistributionOutboxError(f"outbox {field} is malformed")
     identity = document.get("publication_identity")
     artifact = document.get("artifact")
     if not isinstance(identity, Mapping) or not isinstance(artifact, Mapping):
@@ -1467,6 +1574,13 @@ def _validate_document(document: Mapping[str, Any], expected_id: str) -> None:
         raise DistributionOutboxError("outbox correlation is incomplete")
     if not isinstance(providers, Mapping) or not providers:
         raise DistributionOutboxError("outbox provider objectives are missing")
+    for leg in providers.values():
+        if (
+            not isinstance(leg, Mapping)
+            or not isinstance(leg.get("result"), str)
+            or leg["result"] not in PROVIDER_RESULTS
+        ):
+            raise DistributionOutboxError("outbox provider result is invalid")
     if not _SHA256.fullmatch(str(artifact.get("sha256") or "")):
         raise DistributionOutboxError("outbox artifact digest is invalid")
     _safe_value(document)
@@ -1503,6 +1617,7 @@ class DistributionOutboxRepository:
         authorize: Callable[[], None] | None = None,
         provider_approvals: Mapping[str, Mapping[str, Any]] | None = None,
         provider_context: Mapping[str, Mapping[str, Any]] | None = None,
+        await_media_review: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         verify_artifact(self.storage, artifact)
         item_id = outbox_id_for(
@@ -1536,6 +1651,8 @@ class DistributionOutboxRepository:
                     or existing.get("provider_objectives") != expected["provider_objectives"]
                 ):
                     raise OutboxConflictError("logical outbox item conflicts with existing record")
+                if await_media_review and "media_review" not in existing:
+                    raise OutboxConflictError("existing outbox lacks the private media review gate")
                 if source_ownership is not None:
                     existing["source_ownership"] = _safe_value(source_ownership)
                 for provider in provider_objectives:
@@ -1630,6 +1747,8 @@ class DistributionOutboxRepository:
                 "updated_at": timestamp,
             }
             _ensure_truth_fields(document)
+            if await_media_review:
+                document["media_review"] = {"status": "pending", "audit_trail": []}
             _ensure_provider_reconciliation(
                 document,
                 due_at=self.now() + INITIAL_RECONCILIATION_DELAY,
@@ -1646,6 +1765,171 @@ class DistributionOutboxRepository:
             _create,
         )
         return captured, created
+
+    def record_media_review(
+        self,
+        outbox_id: str,
+        *,
+        accepted_job_id: str,
+        publication_digest: str,
+        artifact_sha256: str,
+        reviewer: str,
+        reviewed_at: str,
+        decision: str,
+        checks_confirmed: bool,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Review the already-private immutable MP4, not a future render.
+
+        Persist approval on the existing provider legs and audit record in one
+        CAS. Repeated identical decisions are idempotent; competing or changed
+        decisions require explicit reconciliation, never silent reauthorization.
+        """
+        document = self.read(outbox_id)
+        if document is None:
+            raise OutboxConflictError("prepared video does not exist")
+        verify_artifact(self.storage, _artifact_from(document))
+        if decision not in {"approved", "changes_requested", "rejected"}:
+            raise OutboxConflictError("invalid media review decision")
+        approval = _provider_approval(
+            {
+                "approved": True,
+                "approved_by": reviewer,
+                "approved_at": reviewed_at,
+                "source": "manifest_human_review",
+            },
+            publication_digest=publication_digest,
+            manifest_sha256=document["publication_identity"]["manifest_sha256"],
+        )
+        if checks_confirmed is not True or approval["approved"] is not True:
+            raise OutboxConflictError("explicit human media review checks are required")
+        review_time = _parse_time(reviewed_at)
+        if (
+            review_time is None
+            or datetime.fromisoformat(reviewed_at.replace("Z", "+00:00")).tzinfo is None
+            or review_time < _parse_time(document["created_at"])
+            or review_time > self.now() + timedelta(minutes=5)
+        ):
+            raise OutboxConflictError("media decision predates its artifact or is future-dated")
+        binding = _safe_value(
+            {
+                "outbox_id": outbox_id,
+                "accepted_job_id": accepted_job_id,
+                "publication_digest": publication_digest,
+                "artifact_sha256": artifact_sha256,
+                "destination_sha256": media_destination_sha256(document),
+                "reviewer": reviewer,
+                "reviewed_at": reviewed_at,
+                "decision": decision,
+                "checks_confirmed": True,
+                "notes": notes,
+            }
+        )
+
+        def _record(current: dict[str, Any]) -> None:
+            review = current.get("media_review")
+            if (
+                not isinstance(review, dict)
+                or current["publication_identity"]["accepted_job_id"] != accepted_job_id
+                or current["publication_digest"] != publication_digest
+                or current["artifact"]["sha256"] != artifact_sha256
+                or current["artifact"]["media_kind"] != "video"
+                or media_destination_sha256(current) != binding["destination_sha256"]
+            ):
+                raise OutboxConflictError("media decision is not bound to this prepared video")
+            previous = review.get("binding")
+            if previous is not None:
+                # HTTP retries can receive a new server-generated timestamp.
+                # Keep the original decision, audit event and admission window.
+                if {key: value for key, value in previous.items() if key != "reviewed_at"} != {
+                    key: value for key, value in binding.items() if key != "reviewed_at"
+                }:
+                    raise OutboxConflictError("media review already consumed; reconcile explicitly")
+                return
+            if current.get("claim") is not None or any(
+                leg.get("intent") or leg.get("receipts") for leg in current["providers"].values()
+            ):
+                raise OutboxConflictError("media review cannot authorize ambiguous prior work")
+            review.update(status=decision, binding=binding)
+            review["audit_trail"].append(binding)
+            for leg in current["providers"].values():
+                if decision == "approved":
+                    leg["approval"] = approval
+                    # The existing verification budget begins at media
+                    # admission, not while the human is reviewing private bytes.
+                    leg["verification_horizon_at"] = _iso(self.now() + timedelta(hours=24))
+                    leg["active_schedule_token"] = None
+            if decision == "approved":
+                _ensure_provider_reconciliation(
+                    current, due_at=self.now() + INITIAL_RECONCILIATION_DELAY
+                )
+
+        return self._update(outbox_id, _record)
+
+    def record_owner_release_authorization(self, outbox_id: str, *, owner: str) -> dict[str, Any]:
+        """Persist the exact owner exception separately from human media review."""
+        if owner != OWNER_RELEASE_OWNER:
+            raise OutboxConflictError("owner release requires the designated owner")
+        document = self.read(outbox_id)
+        if document is None:
+            raise OutboxConflictError("prepared video does not exist")
+
+        def _record(current: dict[str, Any]) -> None:
+            identity = current.get("publication_identity")
+            if not isinstance(identity, Mapping):
+                raise OutboxConflictError("owner release publication identity is missing")
+            from podcaster.video.recovery import read_selected
+
+            try:
+                selected = read_selected(self.storage, str(identity.get("accepted_job_id") or ""))
+            except (ValueError, TypeError, KeyError) as exc:
+                raise OutboxConflictError(
+                    "owner release selected artifact is unavailable or invalid"
+                ) from exc
+            providers = current.get("providers")
+            youtube = providers.get("youtube") if isinstance(providers, Mapping) else None
+            context = youtube.get("context") if isinstance(youtube, Mapping) else None
+            metadata_digest = (
+                context.get("publication_metadata_sha256") if isinstance(context, Mapping) else None
+            )
+            if not isinstance(metadata_digest, str):
+                raise OutboxConflictError("owner release publication metadata binding is missing")
+            evidence = owner_release_evidence(
+                identity,
+                selected,
+                current.get("artifact", {}),
+                current.get("canonical_artifact", {}),
+                publication_metadata_sha256=metadata_digest,
+            )
+            if evidence is None:
+                raise OutboxConflictError(
+                    "owner release identity or selected artifact does not match policy"
+                )
+            existing = current.get("owner_release_authorization")
+            if existing is not None:
+                if existing != evidence:
+                    raise OutboxConflictError(
+                        "owner release authorization already differs; reconcile explicitly"
+                    )
+                return
+            review = current.get("media_review")
+            if not isinstance(review, Mapping) or review.get("status") != "pending":
+                raise OutboxConflictError(
+                    "owner release requires an untouched pending media-review state"
+                )
+            if current.get("claim") is not None or any(
+                leg.get("intent") or leg.get("receipts")
+                for leg in current.get("providers", {}).values()
+                if isinstance(leg, Mapping)
+            ):
+                raise OutboxConflictError(
+                    "owner release cannot authorize ambiguous prior provider work"
+                )
+            current["owner_release_authorization"] = evidence
+            authorized_at = _parse_time(evidence.get("authorized_at"))
+            youtube["verification_horizon_at"] = _iso(authorized_at + timedelta(hours=24))
+
+        return self._update(outbox_id, _record)
 
     def _register_artifact_reference(self, artifact_sha256: str, outbox_id: str) -> None:
         path = f"{ARTIFACT_REFERENCE_PREFIX}/{artifact_sha256}.json"
@@ -1816,6 +2100,8 @@ class DistributionOutboxRepository:
         result: dict[str, Any] = {}
 
         def _claim(document: dict[str, Any]) -> None:
+            if not owner_release_allows_distribution(document, self.storage):
+                raise MediaReviewRequiredError("separate prepared-media review required")
             now = self.now()
             _ensure_truth_fields(document)
             current = document.get("claim")
@@ -2023,6 +2309,66 @@ class DistributionOutboxRepository:
 
         return self._update(claim.outbox_id, _heartbeat)
 
+    def authorize_dispatch(
+        self,
+        claim: Claim,
+        *,
+        provider: str,
+        operation: str | None = None,
+        provider_io: bool = True,
+    ) -> dict[str, Any]:
+        """Check live fencing and the original verification window at provider I/O."""
+        document = self.read(claim.outbox_id)
+        if document is None:
+            raise DistributionOutboxError("outbox item does not exist")
+        self._require_claim(document, claim, mutation=operation is not None)
+        artifact = document["artifact"]
+        canonical = document.get("canonical_artifact") or {}
+        if (
+            document["publication_digest"]
+            != _publication_digest(document["publication_identity"], artifact)
+            or canonical.get("selected") is not True
+            or canonical.get("artifact_id") != artifact["sha256"]
+            or any(
+                canonical.get(field) != artifact[field]
+                for field in ("path", "sha256", "media_kind")
+            )
+        ):
+            raise DistributionOutboxError("canonical media identity changed")
+        leg = self._provider(document, provider)
+        identity = document.get("publication_identity")
+        from podcaster.video.recovery import private_original
+
+        owner_release_approved = (
+            provider == "youtube"
+            and isinstance(identity, Mapping)
+            and private_original(identity.get("accepted_job_id"))
+            and media_review_allows_distribution(document)
+        )
+        if not provider_approval_is_valid(document, provider) and not owner_release_approved:
+            raise MediaReviewRequiredError("provider approval is missing or stale")
+        horizon = _parse_time(leg.get("verification_horizon_at"))
+        horizon_expired = horizon is None or self.now() >= horizon
+        budget_exhausted = int(leg.get("verification_attempt") or 0) >= int(
+            leg.get("verification_budget") or 0
+        )
+        if (provider_io or operation is not None) and (
+            budget_exhausted
+            or (horizon_expired and (operation is not None or not owner_release_approved))
+        ):
+            raise DistributionOutboxError("provider verification window is exhausted")
+        if operation is not None:
+            intent = leg.get("intent") or {}
+            if (
+                intent.get("operation") != operation
+                or not intent.get("consumed_at")
+                or intent.get("consumed_owner") != claim.owner
+                or intent.get("consumed_fence") != claim.fencing_token
+                or intent.get("consumed_attempt_id") != claim.attempt_id
+            ):
+                raise StaleClaimError("provider operation is not owned by this dispatch")
+        return document
+
     def persist_intent(
         self,
         claim: Claim,
@@ -2031,10 +2377,16 @@ class DistributionOutboxRepository:
         operation: str,
         expected_provider_item_id: str | None = None,
         precondition_fingerprint: str | None = None,
+        not_after: datetime | None = None,
     ) -> dict[str, Any]:
         captured: dict[str, Any] = {}
 
         def _persist(document: dict[str, Any]) -> None:
+            now = self.now()
+            if not_after is not None and (
+                not_after.tzinfo is None or not_after.utcoffset() is None or now >= not_after
+            ):
+                raise MutationIntentExpiredError("provider mutation intent deadline expired")
             self._require_claim(document, claim, mutation=True)
             leg = self._provider(document, provider)
             attempt = _active_attempt(document)
@@ -2086,7 +2438,7 @@ class DistributionOutboxRepository:
                 "provider": _require_token("provider", provider),
                 "operation": _require_token("operation", operation),
                 "operation_type": _recovery_operation_type(provider, operation),
-                "created_at": _iso(self.now()),
+                "created_at": _iso(now),
                 "created_fence": claim.fencing_token,
                 "consumed_at": None,
                 "consumed_fence": None,
@@ -2108,7 +2460,7 @@ class DistributionOutboxRepository:
             _attempt_event(
                 _active_attempt(document),
                 "intent_persisted",
-                _iso(self.now()),
+                intent["created_at"],
                 provider=provider,
                 intent_id=intent["intent_id"],
             )
@@ -2124,10 +2476,19 @@ class DistributionOutboxRepository:
         provider: str,
         provider_timeout_seconds: int,
         receipt_margin_seconds: int,
+        not_after: datetime | None = None,
     ) -> dict[str, Any]:
         captured: dict[str, Any] = {}
 
         def _consume(document: dict[str, Any]) -> None:
+            now = self.now()
+            required = provider_timeout_seconds + receipt_margin_seconds
+            if not_after is not None and (
+                not_after.tzinfo is None
+                or not_after.utcoffset() is None
+                or now + timedelta(seconds=required) >= not_after
+            ):
+                raise MutationIntentExpiredError("provider mutation intent deadline expired")
             self._require_claim(document, claim, mutation=True)
             leg = self._provider(document, provider)
             intent = leg.get("intent")
@@ -2136,13 +2497,12 @@ class DistributionOutboxRepository:
             if intent.get("consumed_at"):
                 raise DistributionOutboxError("provider mutation intent is already consumed")
             expiry = _parse_time(document["claim"]["lease_expires_at"])
-            remaining = (expiry - self.now()).total_seconds() if expiry else 0
-            required = provider_timeout_seconds + receipt_margin_seconds
+            remaining = (expiry - now).total_seconds() if expiry else 0
             if remaining <= required:
                 raise LeaseBudgetError(
                     f"remaining lease {remaining:.3f}s does not exceed required {required}s"
                 )
-            intent["consumed_at"] = _iso(self.now())
+            intent["consumed_at"] = _iso(now)
             intent["consumed_fence"] = claim.fencing_token
             intent["consumed_owner"] = claim.owner
             intent["consumed_attempt_id"] = claim.attempt_id
@@ -2153,6 +2513,7 @@ class DistributionOutboxRepository:
                 intent["consumed_at"],
                 provider=provider,
                 intent_id=intent["intent_id"],
+                intent=dict(intent),
             )
             captured.update(intent)
 
@@ -2208,6 +2569,7 @@ class DistributionOutboxRepository:
                 receipt["at"],
                 provider=provider,
                 receipt_id=receipt["receipt_id"],
+                receipt=dict(receipt),
             )
             captured.update(receipt)
 
@@ -2302,29 +2664,46 @@ class DistributionOutboxRepository:
         *,
         provider: str,
         due_at: datetime,
-    ) -> str:
+    ) -> str | None:
         captured: dict[str, str] = {}
 
         def _schedule(document: dict[str, Any]) -> None:
             self._require_claim(document, claim)
             leg = self._provider(document, provider)
+            horizon = _parse_time(str(leg.get("verification_horizon_at") or ""))
+            exhaustion_reason = None
+            if int(leg.get("verification_attempt") or 0) >= int(
+                leg.get("verification_budget") or 0
+            ):
+                exhaustion_reason = "provider verification budget is exhausted"
+            elif horizon is None or self.now() >= horizon or due_at > horizon:
+                exhaustion_reason = "provider verification horizon is exhausted"
+            if exhaustion_reason:
+                captured.pop("token", None)
+                leg["result"] = "manual_handoff_required"
+                leg["next_reconcile_at"] = None
+                leg["active_schedule_token"] = None
+                leg["active_schedule_source"] = None
+                leg["schedule_notification_token"] = None
+                leg["schedule_notification_sent_at"] = None
+                leg["notification_reservation"] = None
+                if leg.get("verification"):
+                    leg["verification"]["result"] = "manual_handoff_required"
+                    leg["verification"]["exhaustion_reason"] = exhaustion_reason
+                self._refresh_aggregate(document)
+                _attempt_event(
+                    _active_attempt(document),
+                    "verifying",
+                    _iso(self.now()),
+                    provider=provider,
+                    result="manual_handoff_required",
+                    exhaustion_reason=exhaustion_reason,
+                )
+                return
             existing = leg.get("active_schedule_token")
             if existing and leg.get("active_schedule_source") != "initial_notification":
                 captured["token"] = str(existing)
                 return
-            if int(leg.get("verification_attempt") or 0) >= int(
-                leg.get("verification_budget") or 0
-            ):
-                leg["result"] = "manual_handoff_required"
-                leg["next_reconcile_at"] = None
-                self._refresh_aggregate(document)
-                raise DistributionOutboxError("provider verification budget is exhausted")
-            horizon = _parse_time(str(leg.get("verification_horizon_at") or ""))
-            if horizon is not None and due_at > horizon:
-                leg["result"] = "manual_handoff_required"
-                leg["next_reconcile_at"] = None
-                self._refresh_aggregate(document)
-                raise DistributionOutboxError("provider verification horizon is exhausted")
             token = hashlib.sha256(
                 f"{claim.outbox_id}|{provider}|{_iso(due_at)}".encode("utf-8")
             ).hexdigest()
@@ -2338,7 +2717,7 @@ class DistributionOutboxRepository:
             captured["token"] = token
 
         self._update(claim.outbox_id, _schedule)
-        return captured["token"]
+        return captured.get("token")
 
     def consume_schedule_token(
         self,
@@ -2378,6 +2757,18 @@ class DistributionOutboxRepository:
                 "failed_terminal": "failed_terminal",
             }
             outcome = terminal_map.get(weekly_state)
+            if (
+                outcome in {"partial", "manual_action_required"}
+                and "media_review" in document
+                and media_review_allows_distribution(document)
+                and any(
+                    leg.get("result") == "pending_provider"
+                    for leg in document["providers"].values()
+                )
+            ):
+                # A completed/manual leg must not revoke the already-reviewed
+                # pending leg. Ambiguous consumed intents still fence takeover.
+                outcome = None
             if outcome and not attempt.get("terminal_outcome"):
                 attempt["terminal_outcome"] = outcome
                 attempt["provider_evidence"] = {
@@ -2458,6 +2849,8 @@ class DistributionOutboxRepository:
                 if raw is None:
                     continue
                 document = json.loads(raw.decode("utf-8"))
+                if not media_review_allows_distribution(document):
+                    continue
                 for provider, leg in document.get("providers", {}).items():
                     due_at = _parse_time(str(leg.get("next_reconcile_at") or ""))
                     token = leg.get("active_schedule_token")
@@ -2838,6 +3231,8 @@ class DistributionOutboxRepository:
             if raw is None:
                 continue
             document = _load_outbox_document(raw)
+            if not media_review_allows_distribution(document):
+                continue
             item_id = str(document["outbox_id"])
             document = self._update(
                 item_id,
@@ -3047,6 +3442,8 @@ class DistributionOutboxRepository:
         if mutation and (claim.read_only or current.get("read_only")):
             raise StaleClaimError("takeover claim is reconciliation-only")
         if mutation:
+            if not media_review_allows_distribution(document):
+                raise MediaReviewRequiredError("prepared-media review is missing or stale")
             attempt = _active_attempt(document)
             if attempt.get("authz_source") != "initial_enqueue" and not (
                 _recovery_authorization_binding_is_valid(
@@ -3300,6 +3697,341 @@ def four_cycle_acceptance(documents: Iterable[Mapping[str, Any]]) -> bool:
     return all((later - earlier).days == 7 for earlier, later in zip(parsed, parsed[1:]))
 
 
+def _proof_token(value: Any) -> bool:
+    return isinstance(value, str) and _SAFE_TOKEN.fullmatch(value) is not None
+
+
+def _proof_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment.astimezone(timezone.utc) if moment.tzinfo else None
+
+
+def _bound_outbox_operation(record: Mapping[str, Any], provider: str) -> bool:
+    operation = record.get("operation")
+    operation_type = record.get("operation_type")
+    return (
+        isinstance(operation, str)
+        and isinstance(operation_type, str)
+        and bool(operation_type)
+        and RECOVERY_MUTATION_OPERATION_TYPES.get(provider, {}).get(operation) == operation_type
+    )
+
+
+def _bound_outbox_receipts(
+    leg: Mapping[str, Any], provider: str, attempts: list[Mapping[str, Any]]
+) -> bool:
+    receipts = leg.get("receipts")
+    verification = leg.get("verification")
+    history = leg.get("intent_history", [])
+    if (
+        not isinstance(receipts, list)
+        or not receipts
+        or not isinstance(verification, dict)
+        or not isinstance(history, list)
+    ):
+        return False
+    intents = [*history, leg.get("intent")]
+    if any(
+        not isinstance(intent, dict)
+        or not _proof_token(intent.get("intent_id"))
+        or not _bound_outbox_operation(intent, provider)
+        for intent in intents
+    ):
+        return False
+    by_id = {intent.get("intent_id"): intent for intent in intents}
+    if len(by_id) != len(intents) or None in by_id:
+        return False
+    receipt_ids = set()
+    seen_intents = set()
+    for receipt in receipts:
+        if (
+            not isinstance(receipt, dict)
+            or not all(
+                _proof_token(receipt.get(field))
+                for field in ("receipt_id", "intent_id", "attempt_id", "provider_item_id")
+            )
+            or not _bound_outbox_operation(receipt, provider)
+        ):
+            return False
+        intent = by_id.get(receipt.get("intent_id"))
+        if (
+            intent is None
+            or not intent.get("consumed_at")
+            or not _proof_token(intent.get("consumed_owner"))
+            or not _proof_token(receipt.get("consumed_owner"))
+            or type(intent.get("consumed_fence")) is not int
+            or intent["consumed_fence"] < 1
+            or type(receipt.get("fencing_token")) is not int
+            or receipt["fencing_token"] < 1
+            or receipt.get("receipt_id") in receipt_ids
+            or receipt.get("intent_id") in seen_intents
+            or any(
+                receipt.get(field) != intent.get(field)
+                for field in ("operation", "operation_type", "consumed_owner")
+            )
+            or receipt.get("attempt_id") != intent.get("consumed_attempt_id")
+            or not attempts
+            or receipt.get("attempt_id") != attempts[-1].get("attempt_id")
+            or receipt.get("fencing_token") != intent.get("consumed_fence")
+            or receipt.get("provider") != provider
+            or intent.get("provider") != provider
+            or receipt.get("ambiguous") is not False
+            or receipt.get("transport_class") != "accepted"
+            or receipt["provider_item_id"] != verification.get("provider_item_id")
+            or _proof_timestamp(receipt.get("at")) is None
+            or _proof_timestamp(intent["consumed_at"]) is None
+            or _proof_timestamp(receipt["at"]) < _proof_timestamp(intent["consumed_at"])
+        ):
+            return False
+        attempt = attempts[-1]
+        events = attempt.get("events")
+        if not isinstance(events, list):
+            return False
+        claim = None
+        persisted = None
+        consumed = None
+        recorded = None
+        previous_at = attempt.get("authorized_at")
+        previous_fence = 0
+        for sequence, event in enumerate(events, start=1):
+            if (
+                not isinstance(event, Mapping)
+                or type(event.get("sequence")) is not int
+                or event["sequence"] != sequence
+                or event.get("event_type") != event.get("state")
+                or _proof_timestamp(event.get("at")) is None
+                or _proof_timestamp(previous_at) is None
+                or _proof_timestamp(event["at"]) < _proof_timestamp(previous_at)
+            ):
+                return False
+            previous_at = event["at"]
+            if event.get("state") in ("claimed", "reconciling"):
+                fence = event.get("fencing_token")
+                if (
+                    type(fence) is not int
+                    or fence <= previous_fence
+                    or not all(
+                        _proof_token(event.get(field))
+                        for field in ("owner", "claim_id", "execution_id")
+                    )
+                ):
+                    return False
+                previous_fence = fence
+                claim = event
+            elif event.get("provider") == provider:
+                if (
+                    event.get("state") == "intent_persisted"
+                    and event.get("intent_id") == intent["intent_id"]
+                ):
+                    if (
+                        persisted is not None
+                        or claim is None
+                        or claim["state"] != "claimed"
+                        or type(intent.get("created_fence")) is not int
+                        or intent["created_fence"] != claim["fencing_token"]
+                        or _proof_timestamp(intent.get("created_at")) is None
+                        or _proof_timestamp(event["at"]) < _proof_timestamp(intent["created_at"])
+                    ):
+                        return False
+                    persisted = event
+                elif (
+                    event.get("state") == "mutating"
+                    and event.get("intent_id") == intent["intent_id"]
+                ):
+                    if (
+                        persisted is None
+                        or consumed is not None
+                        or claim is None
+                        or claim["state"] != "claimed"
+                        or claim["owner"] != intent["consumed_owner"]
+                        or claim["fencing_token"] != intent["consumed_fence"]
+                        or event["at"] != intent["consumed_at"]
+                    ):
+                        return False
+                    consumed = event
+                elif (
+                    event.get("state") == "receipt_persisted"
+                    and event.get("receipt_id") == receipt["receipt_id"]
+                ):
+                    if (
+                        consumed is None
+                        or recorded is not None
+                        or claim is None
+                        or claim["owner"] != receipt["consumed_owner"]
+                        or claim["fencing_token"] != receipt["fencing_token"]
+                        or event["at"] != receipt["at"]
+                    ):
+                        return False
+                    recorded = event
+        if consumed is None or recorded is None:
+            return False
+        # Terminal snapshots retain older records; live attempts retain the same
+        # mutation evidence in their append-only consume/receipt events.
+        snapshot = attempt.get("provider_evidence")
+        retained = snapshot.get(provider) if isinstance(snapshot, Mapping) else None
+        try:
+            if "intent" in consumed and not _exact_canonical_equal(consumed["intent"], intent):
+                return False
+            if "receipt" in recorded and not _exact_canonical_equal(recorded["receipt"], receipt):
+                return False
+            if attempt.get("terminal_outcome"):
+                if not isinstance(retained, Mapping) or not isinstance(
+                    retained.get("receipts"), list
+                ):
+                    return False
+                matches = [
+                    item
+                    for item in retained["receipts"]
+                    if isinstance(item, Mapping) and item.get("receipt_id") == receipt["receipt_id"]
+                ]
+                if len(matches) != 1 or not _exact_canonical_equal(matches[0], receipt):
+                    return False
+                retained_intent = retained.get("intent")
+                if (
+                    isinstance(retained_intent, Mapping)
+                    and retained_intent.get("intent_id") == intent["intent_id"]
+                    and not _exact_canonical_equal(retained_intent, intent)
+                ):
+                    return False
+            elif "intent" not in consumed or "receipt" not in recorded:
+                return False
+        except DistributionOutboxError:
+            return False
+        receipt_ids.add(receipt["receipt_id"])
+        seen_intents.add(receipt["intent_id"])
+    return seen_intents == set(by_id) and _proof_timestamp(verification.get("at")) is not None
+
+
+def _bound_recovery_readback(leg: Mapping[str, Any], provider: str) -> bool:
+    intent = leg.get("intent")
+    verification = leg.get("verification")
+    return (
+        leg.get("receipts") == []
+        and leg.get("intent_history", []) == []
+        and isinstance(intent, dict)
+        and _proof_token(intent.get("intent_id"))
+        and intent.get("provider") == provider
+        and intent.get("operation") == "recovery_readback"
+        and intent.get("operation_type") == "readback"
+        and isinstance(verification, dict)
+        and leg.get("result") == "externally_verified_public"
+        and verification.get("result") == leg["result"]
+        and _proof_token(intent.get("expected_provider_item_id"))
+        and intent["expected_provider_item_id"] == verification.get("provider_item_id")
+        and _proof_timestamp(verification.get("at")) is not None
+        and all(
+            intent.get(field) is None
+            for field in ("consumed_at", "consumed_owner", "consumed_fence", "consumed_attempt_id")
+        )
+    )
+
+
+def _verification_claim_is_bound(
+    document: Mapping[str, Any],
+    attempt: Mapping[str, Any],
+    provider: str,
+    verification: Mapping[str, Any],
+) -> bool:
+    fence = verification.get("fencing_token")
+    if (
+        type(fence) is not int
+        or fence < 1
+        or type(document.get("fencing_token")) is not int
+        or document["fencing_token"] < fence
+        or verification.get("result") != "externally_verified_public"
+    ):
+        return False
+    events = attempt.get("events")
+    if not isinstance(events, list) or not events:
+        return False
+    claim_event = None
+    verification_claim = None
+    verification_event = None
+    previous_at = attempt.get("authorized_at")
+    previous_fence = 0
+    for sequence, event in enumerate(events, start=1):
+        if (
+            not isinstance(event, Mapping)
+            or type(event.get("sequence")) is not int
+            or event["sequence"] != sequence
+            or not _proof_token(event.get("state"))
+            or event.get("event_type") != event["state"]
+            or _proof_timestamp(event.get("at")) is None
+            or _proof_timestamp(previous_at) is None
+            or _proof_timestamp(event["at"]) < _proof_timestamp(previous_at)
+        ):
+            return False
+        previous_at = event["at"]
+        if event["state"] in ("claimed", "reconciling"):
+            event_fence = event.get("fencing_token")
+            if (
+                type(event_fence) is not int
+                or not previous_fence < event_fence <= document["fencing_token"]
+                or not all(
+                    _proof_token(event.get(field))
+                    for field in ("owner", "claim_id", "execution_id")
+                )
+            ):
+                return False
+            previous_fence = event_fence
+            claim_event = event
+        elif event["state"] == "verifying" and event.get("provider") == provider:
+            verification_claim = claim_event
+            verification_event = event
+    if (
+        claim_event is None
+        or claim_event["fencing_token"] != document["fencing_token"]
+        or verification_claim is None
+        or verification_event is None
+        or verification_claim["fencing_token"] != fence
+        or verification_event.get("at") != verification.get("at")
+        or verification_event.get("result") != verification["result"]
+    ):
+        return False
+
+    current = document.get("claim")
+    if current is not None:
+        if (
+            not isinstance(current, Mapping)
+            or type(current.get("fencing_token")) is not int
+            or current["fencing_token"] != document["fencing_token"]
+            or current.get("attempt_id") != attempt["attempt_id"]
+            or any(
+                not _proof_token(current.get(field)) or current[field] != claim_event.get(field)
+                for field in ("owner", "claim_id", "execution_id")
+            )
+            or current["fencing_token"] != claim_event["fencing_token"]
+        ):
+            return False
+    if not attempt.get("terminal_outcome"):
+        return current is not None
+
+    # Release freezes the original proof. Later reconciliation appends readbacks
+    # without rewriting that snapshot or borrowing a consumed mutation's fence.
+    snapshot = attempt.get("provider_evidence")
+    snapshot_leg = snapshot.get(provider) if isinstance(snapshot, Mapping) else None
+    if not isinstance(snapshot_leg, Mapping):
+        return False
+    retained = snapshot_leg.get("verification")
+    readbacks = attempt.get("post_terminal_readbacks", [])
+    if not isinstance(readbacks, list):
+        return False
+    for readback in readbacks:
+        if not isinstance(readback, Mapping):
+            return False
+        if readback.get("provider") == provider:
+            retained = readback.get("verification")
+    try:
+        return isinstance(retained, Mapping) and _exact_canonical_equal(retained, verification)
+    except DistributionOutboxError:
+        return False
+
+
 def _authoritative_green_document(document: Mapping[str, Any]) -> bool:
     aggregation = document.get("weekly_aggregation")
     attempts = document.get("attempts")
@@ -3307,9 +4039,11 @@ def _authoritative_green_document(document: Mapping[str, Any]) -> bool:
     identity = document.get("publication_identity")
     artifact = document.get("artifact")
     canonical = document.get("canonical_artifact")
+    aggregate = document.get("aggregate")
+    objectives = document.get("provider_objectives")
     if not all(
         isinstance(value, Mapping)
-        for value in (aggregation, providers, identity, artifact, canonical)
+        for value in (aggregation, providers, identity, artifact, canonical, aggregate, objectives)
     ) or not isinstance(attempts, list):
         return False
     state = aggregation.get("state")
@@ -3317,50 +4051,97 @@ def _authoritative_green_document(document: Mapping[str, Any]) -> bool:
         return False
     if (
         aggregation.get("rule_version") != "weekly-publication-truth-v1"
-        or not aggregation.get("decision_id")
-        or not all(identity.get(field) for field in ("week", "accepted_job_id", "publish_run_id"))
-        or not _SHA256.fullmatch(str(identity.get("article_sha256") or ""))
-        or not _SHA256.fullmatch(str(identity.get("manifest_sha256") or ""))
-        or not _SHA256.fullmatch(str(document.get("publication_digest") or ""))
-        or not _SHA256.fullmatch(str(artifact.get("sha256") or ""))
+        or not _proof_token(aggregation.get("decision_id"))
+        or not _proof_token(document.get("outbox_id"))
+        or not all(
+            _proof_token(identity.get(field))
+            for field in ("week", "accepted_job_id", "publish_run_id")
+        )
+        or not all(
+            isinstance(value, str) and _SHA256.fullmatch(value)
+            for value in (
+                identity.get("article_sha256"),
+                identity.get("manifest_sha256"),
+                document.get("publication_digest"),
+                artifact.get("sha256"),
+            )
+        )
+        or not _proof_token(artifact.get("media_kind"))
         or canonical.get("selected") is not True
         or canonical.get("artifact_id") != artifact.get("sha256")
-        or not canonical.get("selection_version")
+        or not _proof_token(canonical.get("selection_version"))
         or document.get("publication_digest") != _publication_digest(identity, artifact)
+        or not providers
+        or set(providers) != set(objectives)
+        or any(
+            not _proof_token(provider) or objective != "public"
+            for provider, objective in objectives.items()
+        )
+        or not attempts
+        or any(
+            not isinstance(attempt, Mapping)
+            or attempt.get("record_version") != ATTEMPT_RECORD_VERSION
+            or not _proof_token(attempt.get("attempt_id"))
+            for attempt in attempts
+        )
     ):
         return False
     evaluated = aggregation.get("evaluated_attempt_ids")
-    attempt_ids = [
-        attempt.get("attempt_id") for attempt in attempts if isinstance(attempt, Mapping)
-    ]
-    if evaluated != attempt_ids or aggregation.get("winning_attempt_id") not in attempt_ids:
+    attempt_ids = [attempt["attempt_id"] for attempt in attempts]
+    winner = attempts[-1]
+    if (
+        len(set(attempt_ids)) != len(attempt_ids)
+        or evaluated != attempt_ids
+        or aggregation.get("winning_attempt_id") != winner["attempt_id"]
+        or winner.get("terminal_outcome") not in (None, "published_verified")
+    ):
         return False
-    if aggregation.get("unresolved_conditions") or not aggregation.get("proof_references"):
+    references = aggregation.get("proof_references")
+    if (
+        aggregation.get("unresolved_conditions") != []
+        or not isinstance(references, list)
+        or not references
+        or not all(_proof_token(reference) for reference in references)
+    ):
         return False
     if state == "published_verified_recovered":
-        winner = next(
-            (
-                attempt
-                for attempt in attempts
-                if isinstance(attempt, Mapping)
-                and attempt.get("attempt_id") == aggregation.get("winning_attempt_id")
-            ),
-            None,
-        )
         authz = document.get("recovery_authz")
         if (
-            not isinstance(winner, Mapping)
-            or not winner.get("predecessor_attempt_id")
+            not winner.get("predecessor_attempt_id")
             or not isinstance(authz, list)
             or not _recovery_authorization_is_valid(document, winner, authz)
         ):
             return False
+    elif (
+        len(attempts) != 1
+        or winner.get("predecessor_attempt_id") is not None
+        or winner.get("authz_source") != "initial_enqueue"
+        or not _proof_token(winner.get("authz_id"))
+    ):
+        return False
     verified_provider_ids: list[str] = []
-    for leg in providers.values():
-        if not isinstance(leg, Mapping) or leg.get("result") != "externally_verified_public":
+    for provider, leg in providers.items():
+        if (
+            not isinstance(leg, Mapping)
+            or leg.get("result") != "externally_verified_public"
+            or not (
+                _bound_outbox_receipts(leg, provider, attempts)
+                or (
+                    state == "published_verified_recovered"
+                    and _bound_recovery_readback(leg, provider)
+                )
+            )
+        ):
             return False
         verification = leg.get("verification")
-        if not isinstance(verification, Mapping):
+        if (
+            not isinstance(verification, Mapping)
+            or not _verification_claim_is_bound(document, winner, provider, verification)
+            or not all(
+                _proof_token(verification.get(field))
+                for field in ("provider_item_id", "native_state", "source")
+            )
+        ):
             return False
         proof = verification.get("proof")
         evidence = proof.get("evidence") if isinstance(proof, Mapping) else None
@@ -3383,7 +4164,7 @@ def _authoritative_green_document(document: Mapping[str, Any]) -> bool:
             or not all(proof.get(field) is True for field in VERIFICATION_PROOF_FIELDS)
             or rebound.get("green") is not True
             or any(rebound.get(field) != proof.get(field) for field in VERIFICATION_PROOF_FIELDS)
-            or provider_item_id not in aggregation.get("proof_references", [])
+            or provider_item_id not in references
             or str(verification.get("native_state") or "").lower() not in ("public", "published")
             or (
                 "readback" not in str(verification.get("source") or "")
@@ -3394,11 +4175,11 @@ def _authoritative_green_document(document: Mapping[str, Any]) -> bool:
         verified_provider_ids.append(str(provider_item_id))
     if len(set(verified_provider_ids)) != len(verified_provider_ids) or sorted(
         verified_provider_ids
-    ) != sorted(aggregation.get("proof_references", [])):
+    ) != sorted(references):
         return False
     return (
         aggregation.get("worker_exit_class") == "zero"
-        and document.get("aggregate", {}).get("externally_verified_public") is True
+        and aggregate.get("externally_verified_public") is True
     )
 
 

@@ -5,12 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import multiprocessing
 import socket
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 from urllib.parse import urlparse
@@ -63,6 +67,411 @@ def _claracle_credit_hostname(text: str) -> str | None:
     return urlparse(credit_value if "://" in credit_value else f"https://{credit_value}").hostname
 
 
+@pytest.fixture
+def render_authority_control(monkeypatch):
+    from podcaster.video import job_runner as runner
+
+    clock = [100.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runner, "run_storage_operation", lambda call, timeout: call())
+    guard = SimpleNamespace(renewal_lock=threading.RLock(), assert_current=MagicMock())
+    budget = SimpleNamespace(remaining_seconds=lambda stage: 200.0 - clock[0])
+    renew = MagicMock(return_value=(180.0,))
+    live = MagicMock()
+    authority = runner._RenderAuthority(guard, budget, renew, live)
+    return runner, authority, guard, renew, live, clock
+
+
+@pytest.mark.parametrize("iteration", range(8))
+def test_slow_concurrent_render_renewals_coalesce_inside_lock(render_authority_control, iteration):
+    _runner, authority, guard, renew, _live, clock = render_authority_control
+    ready = threading.Barrier(4)
+    lock = guard.renewal_lock
+    waits = []
+
+    class ContendedLock:
+        def acquire(self, *, timeout):
+            waits.append(timeout)
+            ready.wait(timeout=5)
+            return lock.acquire(timeout=timeout)
+
+        def release(self):
+            lock.release()
+
+    guard.renewal_lock = ContendedLock()
+
+    def slow_healthy_renewal():
+        clock[0] += 8
+        return (180.0,)
+
+    renew.side_effect = slow_healthy_renewal
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: authority.remaining(), range(4)))
+    assert results == [72.0] * 4
+    assert renew.call_count == 1
+    assert guard.assert_current.call_count == 1
+    assert len(waits) == 4 and max(waits) == 20
+    assert authority.next_heartbeat == 138
+
+
+def test_final_validation_recomputes_budget_after_lock_and_io(render_authority_control):
+    _runner, authority, guard, renew, _live, clock = render_authority_control
+    timeouts = []
+
+    class DelayedLock:
+        def acquire(self, *, timeout):
+            timeouts.append(timeout)
+            clock[0] += 6
+            return True
+
+        def release(self):
+            pass
+
+    guard.renewal_lock = DelayedLock()
+    authority.budget = SimpleNamespace(remaining_seconds=lambda stage: 115.0 - clock[0])
+
+    def slow_renewal():
+        clock[0] += 2
+        return (180.0,)
+
+    renew.side_effect = slow_renewal
+    assert authority.remaining(force_renew=True) == 7
+    assert timeouts == [15]
+
+
+@pytest.mark.parametrize("elapsed", [11, 21])
+def test_final_validation_cannot_return_prewait_budget(render_authority_control, elapsed):
+    runner, authority, guard, renew, _live, clock = render_authority_control
+    authority.budget = SimpleNamespace(remaining_seconds=lambda stage: 110.0 - clock[0])
+    guard.renewal_lock = MagicMock()
+
+    def wait_past_budget(*, timeout):
+        assert timeout == 10
+        clock[0] += elapsed
+        return True
+
+    guard.renewal_lock.acquire.side_effect = wait_past_budget
+    with pytest.raises(runner.OwnershipError, match="exceeded its bound"):
+        authority.remaining(force_renew=True)
+    renew.assert_not_called()
+    guard.renewal_lock.release.assert_called_once()
+
+
+def test_lock_wait_and_storage_share_one_twenty_second_bound(render_authority_control, monkeypatch):
+    runner, authority, guard, _renew, _live, clock = render_authority_control
+    guard.renewal_lock = MagicMock()
+
+    def delayed_acquire(*, timeout):
+        assert timeout == 20
+        clock[0] += 12
+        return True
+
+    guard.renewal_lock.acquire.side_effect = delayed_acquire
+
+    def late_storage(call, timeout):
+        assert timeout == 8
+        result = call()
+        clock[0] += 9
+        return result
+
+    monkeypatch.setattr(runner, "run_storage_operation", late_storage)
+    with pytest.raises(runner.OwnershipError, match="exceeded its bound"):
+        authority.remaining(force_renew=True)
+    assert authority.next_heartbeat == 0
+
+
+@pytest.mark.parametrize("loss", ["fence", "heartbeat", "render", "epoch"])
+def test_throttled_render_checks_loss_fence_and_fixed_deadlines(render_authority_control, loss):
+    runner, authority, guard, renew, live, clock = render_authority_control
+    authority.authorize()
+    if loss == "fence":
+        guard.assert_current.side_effect = runner.OwnershipError("stale fence")
+    elif loss == "heartbeat":
+        live.side_effect = runner.OwnershipError("heartbeat lost")
+    elif loss == "render":
+        authority.budget = SimpleNamespace(remaining_seconds=lambda stage: 0.0)
+    else:
+        authority.deadlines = (99.0,)
+    with pytest.raises(runner.OwnershipError):
+        authority() if loss == "fence" else authority.authorize()
+    assert renew.call_count == 1
+    live.side_effect = None
+    guard.assert_current.side_effect = None
+    clock[0] = 100
+    authority.budget = SimpleNamespace(remaining_seconds=lambda stage: 100.0)
+    authority.deadlines = (180.0,)
+    with pytest.raises(runner.OwnershipError, match="was lost"):
+        authority.authorize()
+
+
+def test_final_validation_forces_bounded_fresh_renewal(render_authority_control, monkeypatch):
+    runner, authority, guard, renew, _live, clock = render_authority_control
+    authority.authorize()
+    timeouts = []
+
+    def operation(call, timeout):
+        timeouts.append(timeout)
+        clock[0] += 8
+        return call()
+
+    monkeypatch.setattr(runner, "run_storage_operation", operation)
+    assert authority.remaining(force_renew=True) == 72
+    assert renew.call_count == 2
+    assert guard.assert_current.call_count == 2
+    assert timeouts == [20]
+
+
+def test_recovery_render_refreshes_superseded_visibility_after_heartbeat(render_authority_control):
+    _runner, authority, guard, renew, _live, clock = render_authority_control
+    authority.refreshable_deadlines = True
+    authority.authorize()
+    clock[0] = 181
+    authority.next_heartbeat = 210
+    renew.return_value = (240.0,)
+    assert authority.remaining() == 19
+    assert renew.call_count == 2
+    assert guard.assert_current.call_count == 4
+
+
+@pytest.mark.parametrize("loss", ["visibility", "editor", "owner", "epoch", "render"])
+def test_recovery_expired_cache_requires_live_authority_before_renewal(
+    render_authority_control, loss
+):
+    runner, authority, guard, renew, live, _clock = render_authority_control
+    authority.refreshable_deadlines = True
+    authority.deadlines = (99.0,)
+    if loss in {"visibility", "editor", "owner"}:
+        guard.assert_current.side_effect = runner.OwnershipError(f"{loss} lost")
+    elif loss == "epoch":
+        live.side_effect = runner.OwnershipError("epoch expired")
+    else:
+        authority.budget = SimpleNamespace(remaining_seconds=lambda stage: 0.0)
+    with pytest.raises(runner.OwnershipError):
+        authority.authorize()
+    renew.assert_not_called()
+    guard.assert_current.side_effect = None
+    live.side_effect = None
+    with pytest.raises(runner.OwnershipError, match="was lost"):
+        authority.authorize()
+
+
+def test_recovery_current_visibility_expiry_fails_after_bounded_read(render_authority_control):
+    runner, authority, _guard, renew, _live, _clock = render_authority_control
+    authority.refreshable_deadlines = True
+    authority.deadlines = (99.0,)
+    renew.return_value = (99.0,)
+    with pytest.raises(runner.OwnershipError, match="has expired"):
+        authority.remaining(force_renew=True)
+    assert renew.call_count == 1
+
+
+@pytest.mark.parametrize("heartbeat_renewed", [False, True])
+def test_recovery_uses_current_persisted_visibility_not_expired_cache(
+    render_authority_control, storage, heartbeat_renewed
+):
+    runner, authority, _guard, renew, _live, clock = render_authority_control
+    from podcaster.video.ownership import VideoOwnershipGuard
+
+    at = datetime.now(timezone.utc)
+
+    def now():
+        return at + timedelta(seconds=clock[0] - 100)
+
+    authority.guard = VideoOwnershipGuard.acquire(
+        storage,
+        "renewed-recovery",
+        owner="video-runner",
+        execution_id="same-worker",
+        visibility_expires_at=at + timedelta(seconds=80),
+        now=now,
+    )
+    authority.refreshable_deadlines = True
+    authority.deadlines = (180.0,)
+    clock[0] = 170
+    if heartbeat_renewed:
+        authority.guard.refresh_visibility(at + timedelta(seconds=140))
+    clock[0] = 181
+    renew.return_value = (240.0,)
+    if heartbeat_renewed:
+        assert authority.remaining() == 19
+        renew.assert_called_once()
+    else:
+        with pytest.raises(runner.OwnershipError, match="has expired"):
+            authority.remaining()
+        renew.assert_not_called()
+
+
+def test_final_validation_kills_hung_authority_io():
+    from podcaster.video import job_runner as runner
+    from podcaster.video.intermediates import StorageOperationTimeout
+
+    guard = SimpleNamespace(renewal_lock=threading.RLock(), assert_current=lambda: None)
+    budget = SimpleNamespace(remaining_seconds=lambda stage: 0.1)
+    authority = runner._RenderAuthority(guard, budget, lambda: time.sleep(30))
+    started = time.monotonic()
+    with pytest.raises(StorageOperationTimeout):
+        authority.remaining(force_renew=True)
+    assert time.monotonic() - started < 4.5
+    assert authority.error is not None
+    assert guard.renewal_lock.acquire(timeout=0)
+    guard.renewal_lock.release()
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_concurrent_render_threads_share_real_forked_renewal(recovery):
+    from podcaster.video import job_runner as runner
+
+    renewals = multiprocessing.get_context("fork").Value("i", 0)
+    fences = multiprocessing.get_context("fork").Value("i", 0)
+    lock = threading.RLock()
+    ready = threading.Barrier(4)
+
+    class ContendedLock:
+        def acquire(self, *, timeout):
+            ready.wait(timeout=5)
+            return lock.acquire(timeout=timeout)
+
+        def release(self):
+            lock.release()
+
+        def __enter__(self):
+            lock.acquire()
+
+        def __exit__(self, *_args):
+            lock.release()
+
+    def renew():
+        with guard.renewal_lock:
+            with renewals.get_lock():
+                renewals.value += 1
+            return (time.monotonic() + 60,)
+
+    def assert_current():
+        with fences.get_lock():
+            fences.value += 1
+
+    guard = SimpleNamespace(renewal_lock=ContendedLock(), assert_current=assert_current)
+    authority = runner._RenderAuthority(
+        guard,
+        SimpleNamespace(remaining_seconds=lambda stage: 100.0),
+        renew,
+        refreshable_deadlines=recovery,
+    )
+
+    def poll_worker(_index):
+        for _ in range(100):
+            remaining = authority.remaining()
+        return remaining
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(poll_worker, range(4)))
+    assert all(5 < remaining <= 60 for remaining in results)
+    assert renewals.value == 1
+    assert fences.value == (2 if recovery else 1)
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_healthy_poll_frequency_is_bounded_by_successful_refresh(
+    render_authority_control, monkeypatch, recovery
+):
+    runner, authority, guard, renew, live, clock = render_authority_control
+    authority.refreshable_deadlines = recovery
+    operations = MagicMock(side_effect=lambda call, timeout: call())
+    monkeypatch.setattr(runner, "run_storage_operation", operations)
+    for _ in range(100):
+        authority.authorize()
+    assert operations.call_count == 1
+    assert guard.assert_current.call_count == (2 if recovery else 1)
+    assert renew.call_count == 1
+    assert live.call_count >= 100
+    clock[0] = 129.999
+    authority.authorize()
+    assert operations.call_count == 1
+    clock[0] = 130
+    authority.authorize()
+    assert operations.call_count == 2
+    assert renew.call_count == 2
+    assert authority.next_heartbeat == 160
+
+
+def test_command_boundary_reads_fence_without_redundant_renewal(render_authority_control):
+    runner, authority, guard, renew, _live, _clock = render_authority_control
+    authority()
+    for _ in range(100):
+        authority.poll()
+    guard.assert_current.side_effect = runner.OwnershipError("boundary fence lost")
+    with pytest.raises(runner.OwnershipError, match="boundary fence lost"):
+        authority()
+    assert renew.call_count == 1
+    assert guard.assert_current.call_count == 2
+    with pytest.raises(runner.OwnershipError, match="was lost"):
+        authority.poll()
+
+
+def test_failed_periodic_refresh_does_not_publish_success(render_authority_control):
+    runner, authority, guard, _renew, _live, clock = render_authority_control
+    authority.authorize()
+    next_refresh = authority.next_heartbeat
+    clock[0] += 30
+    guard.assert_current.side_effect = runner.OwnershipError("refresh fence lost")
+    with pytest.raises(runner.OwnershipError, match="refresh fence lost"):
+        authority.poll()
+    assert authority.next_heartbeat == next_refresh
+    guard.assert_current.side_effect = None
+    with pytest.raises(runner.OwnershipError, match="was lost"):
+        authority.poll()
+
+
+def test_poll_cancellation_kills_only_owned_child(tmp_path):
+    import os
+    import sys
+
+    from podcaster.video import job_runner as runner
+    from podcaster.video.process import run_owned_process
+    from podcaster.video.recovery import RecoveryDenied
+
+    heartbeat = runner._RecoveryQueueLease(None, None, None, None)
+    guard = SimpleNamespace(renewal_lock=threading.RLock(), assert_current=lambda: None)
+    authority = runner._RenderAuthority(
+        guard,
+        SimpleNamespace(remaining_seconds=lambda stage: 60.0),
+        lambda: (time.monotonic() + 60,),
+        heartbeat.check_live,
+    )
+    pid_path = tmp_path / "owned.pid"
+    unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+
+    def lose_heartbeat():
+        deadline = time.monotonic() + 5
+        while not pid_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        heartbeat.error = RuntimeError("lease lost")
+
+    watcher = threading.Thread(target=lose_heartbeat)
+    watcher.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(RecoveryDenied, match="heartbeat lost authority"):
+            run_owned_process(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os,time,pathlib; "
+                    f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid())); "
+                    "time.sleep(20)",
+                ],
+                authorize=authority,
+            )
+        assert time.monotonic() - started < 5
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid_path.read_text()), 0)
+        assert unrelated.poll() is None
+    finally:
+        watcher.join(timeout=5)
+        unrelated.terminate()
+        unrelated.wait(timeout=5)
+
+
 @pytest.fixture(autouse=True)
 def _no_repo_removal_probe():
     """Skip the network HEAD pre-flight so video-runner tests stay hermetic.
@@ -91,6 +500,44 @@ def test_video_runner_does_not_import_audio_align():
     assert not hasattr(vjr, "plan_from_script_aligned")
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("podcaster.video.audio_align")
+
+
+@pytest.mark.parametrize("snapshot", [{"script_sha256": "a" * 64}, None, "corrupt", []])
+def test_exact_script_video_worker_refuses_before_mutating_storage_or_creating_clients(
+    reviewed_stage, monkeypatch, snapshot
+):
+    from podcaster.video import job_runner as video_runner
+
+    storage, result, _generator, _producer, _script = reviewed_stage
+    job_id = result.response["job_id"]
+    manifest = json.loads(storage.get_bytes(manifest_path(job_id)))
+    manifest["review"]["snapshot"] = snapshot
+    manifest["review"]["status"] = "approved"
+    manifest["generation"]["audio_mode"] = "synthesized"
+    storage.put_bytes(manifest_path(job_id), json.dumps(manifest).encode(), "application/json")
+    before = {path: storage.get_bytes(path) for path in storage.list_blobs("jobs/", limit=10000)}
+    boundaries = {}
+    for name in (
+        "create_intermediate_store",
+        "create_scratch_storage_backend",
+        "create_clip_queue_backend",
+        "_load_or_create_video_budget",
+        "claim_pipeline",
+        "enqueue_distribution_job",
+    ):
+        boundaries[name] = MagicMock(
+            side_effect=AssertionError(f"canonical video job crossed {name}")
+        )
+        monkeypatch.setattr(video_runner, name, boundaries[name])
+
+    outcome = run_video_generation(job_id, storage)
+
+    assert outcome.status == STATUS_SKIPPED
+    for boundary in boundaries.values():
+        boundary.assert_not_called()
+    assert {
+        path: storage.get_bytes(path) for path in storage.list_blobs("jobs/", limit=10000)
+    } == before
 
 
 class FakeStorage:
@@ -261,6 +708,13 @@ class FakeQueue:
 
     def delete_message(self, message: QueueMessage):
         self.deleted.append(message)
+
+    def update_message(self, message: QueueMessage, *, visibility_timeout: int):
+        return replace(
+            message,
+            pop_receipt=f"{message.pop_receipt}-renewed",
+            next_visible_on=datetime.now(timezone.utc) + timedelta(seconds=visibility_timeout),
+        )
 
 
 def _make_message(job_id: str, dequeue_count: int = 1) -> QueueMessage:
@@ -601,6 +1055,107 @@ class TestAlreadyProcessed:
 
 
 class TestRunVideoGeneration:
+    def test_completed_attempt_stays_skipped_after_its_original_deadline(
+        self, storage, dry_config, monkeypatch
+    ):
+        from podcaster.video import job_runner as runner
+        from podcaster.video.budget import VideoStageBudget
+
+        job_id = "already-complete"
+        started = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        original = VideoStageBudget.start(now_utc=started, utcnow=lambda: started).to_dict()
+        storage.set_manifest(job_id, {"generation": {"video_runner": {"status": "completed"}}})
+        storage.put_bytes(
+            runner.video_budget_path(job_id), json.dumps(original).encode(), "application/json"
+        )
+        forbidden = MagicMock(side_effect=AssertionError("completed job replayed"))
+        monkeypatch.setattr(runner, "create_intermediate_store", forbidden)
+        result = run_video_generation(
+            job_id,
+            storage,
+            config=dry_config,
+            now=started + timedelta(seconds=5400),
+        )
+        assert result.status == STATUS_SKIPPED
+        assert result.reason == REASON_ALREADY_PROCESSED
+        assert storage.get_bytes(runner.video_budget_path(job_id)) == json.dumps(original).encode()
+        assert (
+            "video_attempt_terminal"
+            not in json.loads(storage.get_bytes(manifest_path(job_id)))["generation"]
+        )
+        forbidden.assert_not_called()
+
+    def test_short_retry_reuses_original_budget(self, storage, dry_config, monkeypatch):
+        from podcaster.video import job_runner as runner
+
+        job_id = "unexpired-attempt"
+        started = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        storage.set_manifest(job_id, {"generation": {"validation": {"duration_seconds": 60}}})
+        storage.set_script(job_id, SAMPLE_SCRIPT)
+        monkeypatch.setattr(
+            "podcaster.video.video_gen.record_episode",
+            MagicMock(side_effect=RuntimeError("transient recording failure")),
+        )
+        observed = []
+        for at in (started, started + timedelta(seconds=60)):
+            with pytest.raises(TransientVideoError):
+                run_video_generation(
+                    job_id,
+                    storage,
+                    config=dry_config,
+                    now=at,
+                    on_budget_resolved=lambda value: observed.append(value.to_dict()),
+                )
+        assert observed[0] == observed[1]
+        assert json.loads(storage.get_bytes(runner.video_budget_path(job_id))) == observed[0]
+        assert (
+            json.loads(storage.get_bytes(manifest_path(job_id)))["generation"].get(
+                "video_attempt_terminal"
+            )
+            is None
+        )
+
+    @pytest.mark.parametrize("redelivery_seconds", [5400, 10800])
+    def test_expired_attempt_is_terminal_before_any_video_side_effect(
+        self, storage, dry_config, monkeypatch, redelivery_seconds
+    ):
+        from podcaster.video import job_runner as runner
+        from podcaster.video.budget import VideoStageBudget
+
+        job_id = "spent-attempt"
+        started = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        storage.set_manifest(
+            job_id,
+            {"generation": {"video_runner": {"status": "failed", "reason": "first_error"}}},
+        )
+        original = VideoStageBudget.start(now_utc=started, utcnow=lambda: started).to_dict()
+        storage.put_bytes(
+            runner.video_budget_path(job_id), json.dumps(original).encode(), "application/json"
+        )
+        for boundary in (
+            "create_intermediate_store",
+            "create_scratch_storage_backend",
+            "create_clip_queue_backend",
+            "claim_pipeline",
+            "commit_immutable_artifact",
+            "distribute_video",
+        ):
+            monkeypatch.setattr(
+                runner, boundary, MagicMock(side_effect=AssertionError(f"crossed {boundary}"))
+            )
+        redelivery = started + timedelta(seconds=redelivery_seconds)
+        outcome = run_video_generation(job_id, storage, config=dry_config, now=redelivery)
+
+        assert outcome.status == STATUS_FAILED
+        assert outcome.reason == runner.REASON_ATTEMPT_EXPIRED
+        assert json.loads(storage.get_bytes(runner.video_budget_path(job_id))) == original
+        generation = json.loads(storage.get_bytes(manifest_path(job_id)))["generation"]
+        assert generation["video_runner"] == {"status": "failed", "reason": "first_error"}
+        assert generation["video_budget"] == original
+        assert (
+            generation["video_attempt_terminal"]["deadline_at_utc"] == original["deadline_at_utc"]
+        )
+
     def test_no_manifest_raises_transient(self, storage, dry_config):
         with pytest.raises(TransientVideoError, match="no manifest"):
             run_video_generation("missing-job", storage, config=dry_config)
@@ -689,10 +1244,11 @@ class TestRunVideoGeneration:
         mock_record.return_value = MagicMock(recorded=[])
 
         def fail_from_budget(*_args, **kwargs):
-            assert kwargs["media_validation_budget"]() <= 0
-            raise RuntimeError(
-                "final media validation failed: insufficient remaining lifecycle budget"
-            )
+            from podcaster.video.ownership import OwnershipError
+
+            with pytest.raises(OwnershipError, match="exceeded its bound"):
+                kwargs["media_validation_budget"]()
+            raise RuntimeError("final media validation failed: lifecycle authority expired")
 
         mock_compose.side_effect = fail_from_budget
 
@@ -707,6 +1263,46 @@ class TestRunVideoGeneration:
         mock_commit.assert_not_called()
         mock_enqueue.assert_not_called()
         mock_distribute.assert_not_called()
+
+    @pytest.mark.parametrize("boundary", ["compose_validation", "before_distribution"])
+    @patch("podcaster.video.job_runner.commit_immutable_artifact")
+    @patch("podcaster.video.video_gen.record_episode")
+    @patch("podcaster.video.video_compose.compose_video")
+    def test_final_validation_uses_bounded_authority_path(
+        self, mock_compose, mock_record, mock_commit, storage, dry_config, monkeypatch, boundary
+    ):
+        from podcaster.video import job_runner as runner
+        from podcaster.video.intermediates import StorageOperationTimeout
+
+        job_id = "bounded-final-validation"
+        storage.set_manifest(job_id, {"generation": {}})
+        storage.set_script(job_id, SAMPLE_SCRIPT)
+        mock_record.return_value = MagicMock(recorded=[])
+        calls = []
+
+        def bounded_storage(call, timeout):
+            calls.append(timeout)
+            raise StorageOperationTimeout("bounded final authority timeout")
+
+        monkeypatch.setattr(runner, "run_storage_operation", bounded_storage)
+
+        def compose(*args, **kwargs):
+            if boundary == "compose_validation":
+                kwargs["media_validation_budget"]()
+            kwargs["output_path"].write_bytes(b"x" * 2048)
+            return MagicMock()
+
+        mock_compose.side_effect = compose
+        with pytest.raises(TransientVideoError, match="video generation failed"):
+            run_video_generation(
+                job_id,
+                storage,
+                config=dry_config,
+                lifecycle_deadline_monotonic=time.monotonic() + 1000,
+                storage_operation_runner=lambda call, timeout: call(),
+            )
+        assert len(calls) == 1 and 0 < calls[0] <= 20
+        mock_commit.assert_not_called()
 
     @patch("podcaster.video.video_gen.record_episode")
     @patch("podcaster.video.video_compose.compose_video")
@@ -858,6 +1454,56 @@ class TestRunVideoGeneration:
         phase_names = {p["name"] for p in perf["phases"]}
         assert {"recording", "composition", "distribution"} <= phase_names
         assert perf["total_wall_seconds"] >= 0.0
+
+    @patch("podcaster.video.job_runner._probe_audio_duration", return_value=60.0)
+    @patch("podcaster.video.video_gen.record_episode")
+    @patch("podcaster.video.video_compose.compose_video")
+    def test_ordinary_spotify_runner_passes_typed_identity_to_real_adapter(
+        self, mock_compose, mock_record, _probe, storage, monkeypatch
+    ):
+        from podcaster.video import distribution
+
+        job_id = "video-ordinary-spotify"
+        storage.set_manifest(
+            job_id,
+            {
+                "job_id": job_id,
+                "generation": {"validation": {"duration_seconds": 60.0}},
+                "request": {
+                    "article_title": "Ordinary draft",
+                    "week": "2026-W37",
+                    "publish_run_id": "123",
+                    "article_sha256": "a" * 64,
+                    "manifest_sha256": "b" * 64,
+                },
+                "lifecycle": {"transitions": [{"to": "accepted"}]},
+            },
+        )
+        storage.set_script(job_id, SAMPLE_SCRIPT)
+        mock_record.return_value = MagicMock(recorded=[])
+
+        def compose(*args, output_path, **kwargs):
+            output_path.write_bytes(b"V" * 2048)
+            return MagicMock(duration_seconds=60.0, segment_count=2, has_audio=False)
+
+        mock_compose.side_effect = compose
+        monkeypatch.delenv("DISTRIBUTION_OUTBOX_ENABLED", raising=False)
+        adapter = MagicMock(wraps=distribution.upload_to_spotify_episode)
+        monkeypatch.setattr(distribution, "upload_to_spotify_episode", adapter)
+        result = run_video_generation(
+            job_id,
+            storage,
+            config=VideoDistributionConfig(
+                spotify_upload_enabled=True, blob_archive_enabled=False, dry_run=True
+            ),
+        )
+        assert result.status == STATUS_COMPLETED
+        assert result.distribution.spotify_upload_updated is True
+        adapter.assert_called_once()
+        assert adapter.call_args.kwargs["publication_identity_context"] == PublicationIdentity(
+            job_id, "2026-W37", "123", "a" * 64, "b" * 64
+        )
+        assert adapter.call_args.kwargs["publication_storage"] is storage
 
     @patch("podcaster.video.video_gen.record_episode")
     @patch("podcaster.video.video_compose.compose_video")
@@ -3106,6 +3752,8 @@ class TestFanoutGating:
         promoted = []
 
         def compose(*_args, output_path, **kwargs):
+            kwargs["authorize"]()
+            assert kwargs["budget"].remaining_seconds() > 0
             source = output_path.parent / "video-only.mp4"
             source.write_bytes(b"source")
 
@@ -3157,7 +3805,9 @@ class TestFanoutGating:
 
         mock_compose.side_effect = compose
 
-        with pytest.raises(TransientVideoError, match="video generation failed"):
+        from podcaster.video.ownership import OwnershipError
+
+        with pytest.raises(OwnershipError, match="editor lease lost"):
             run_video_generation(
                 job_id,
                 storage,
@@ -3233,6 +3883,7 @@ class _VisibilityQueue:
         self._messages = list(messages)
         self.visibility_timeouts: list[int] = []
         self.deleted: list = []
+        self.updated: list[int] = []
 
     def receive_messages(self, max_messages=1, *, visibility_timeout=600):
         self.visibility_timeouts.append(visibility_timeout)
@@ -3250,6 +3901,16 @@ class _VisibilityQueue:
     def delete_message(self, message):
         self.deleted.append(message)
 
+    def update_message(self, message, *, visibility_timeout):
+        self.updated.append(visibility_timeout)
+        if message.next_visible_on is None:
+            return message
+        return replace(
+            message,
+            pop_receipt=f"{message.pop_receipt}-renewed",
+            next_visible_on=datetime.now(timezone.utc) + timedelta(seconds=visibility_timeout),
+        )
+
 
 class TestEditorVisibilityTimeout:
     def test_drain_uses_video_visibility_timeout(self, storage, dry_config, monkeypatch):
@@ -3259,14 +3920,16 @@ class TestEditorVisibilityTimeout:
         storage.set_manifest("j1", {"generation": {"video_runner": {"status": "completed"}}})
         queue = _VisibilityQueue([_make_message("j1")])
         drain(queue, storage, dry_config)
-        assert queue.visibility_timeouts[0] == DEFAULT_VIDEO_VISIBILITY_TIMEOUT
+        assert queue.visibility_timeouts[0] == 900
+        assert queue.updated == [DEFAULT_VIDEO_VISIBILITY_TIMEOUT]
 
     def test_drain_honours_env_override(self, storage, dry_config, monkeypatch):
         monkeypatch.setenv("PODCASTER_VIDEO_VISIBILITY_TIMEOUT", "1234")
         storage.set_manifest("j1", {"generation": {"video_runner": {"status": "completed"}}})
         queue = _VisibilityQueue([_make_message("j1")])
         drain(queue, storage, dry_config)
-        assert queue.visibility_timeouts[0] == 1234
+        assert queue.visibility_timeouts[0] == 900
+        assert queue.updated == [1234]
 
     def test_drain_passes_visibility_deadline_to_job_context(
         self,
@@ -3320,9 +3983,9 @@ class TestEditorVisibilityTimeout:
         deadline_from_request_start = deadlines[0] - started
         remaining_after_receive = deadlines[0] - time.monotonic()
 
-        assert 4.8 <= deadline_from_request_start <= 5.2
-        assert 0 < remaining_after_receive <= 4.95
-        assert remaining_after_receive <= deadline_from_request_start - 0.05
+        assert 5394 <= deadline_from_request_start <= 5396
+        assert 5394 <= remaining_after_receive <= 5396
+        assert queue.updated == [5400]
 
     def test_missing_authoritative_timestamp_fails_closed(
         self,

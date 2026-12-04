@@ -50,6 +50,61 @@ The script is the source material for TTS synthesis. It must meet these constrai
 - Dialogue or quoted speech uses quotation marks (TTS respects these for intonation)
 - No orphan abbreviations; define context on every mention
 
+#### Grounded episode length
+- The caller's explicit spoken-word range is a hard, inclusive constraint;
+  caller duration is soft pacing guidance, not a competing validator.
+- Drafts and complete-dialogue repairs share a deterministic spoken allocation
+  across ordered caller beats (or source headings). Adjacent beats may share a
+  section without losing their order, hosts, repository coverage or disclosures.
+- Clean short sentences do not mean a short episode. Expand through source-backed
+  contrasts, caveats, evidence limits and what-to-watch questions, never repetition
+  or invented adoption, incidence or novelty.
+- If the first length rewrite remains short with valid sections, the second
+  existing length repair requests section-indexed JSON insertions, not another
+  whole-script replacement. Budgets are replanned from actual canonical section
+  counts; opening speech outside sections remains counted and unchanged. New
+  turns are inserted before existing closing turns, preserving every original
+  line. Malformed, non-host, repeated-turn, oversized or non-progressing additions
+  are rejected, and the same canonical range, section and grounding gates apply.
+  The response has exactly one `insertions` key; each nonempty insertion has
+  exactly `section_index` and `turns`. Indexes are unique planned JSON integers,
+  not strings or booleans; turns are nonempty configured-host single lines.
+  Section ceilings sum canonical spoken words across inserted turns, excluding
+  labels and unspoken Markdown, with the existing twenty-word tolerance.
+  The existing ownership-tone rule also validates actual canonical host speech
+  after formatting and dialogue guards, before accepting a candidate. Markdown
+  cannot hide banned reporter narration; metadata is excluded from this check.
+  Sectionless, overlength and structural repairs retain complete-dialogue output.
+  This prevents replacement losses; offline preservation tests do not establish
+  actual model improvement or approve the grounding of added speech.
+- Expansion requests use the latest fenced snapshot instead of accumulating
+  earlier short assistant drafts. `length_expansion_after` retains provider
+  metadata with speech counts null (JSON is not a dialogue);
+  `length_expansion_merged` and final validation measure the actual merged script.
+  No response text is logged.
+  Rejection boundaries emit fixed allowlisted reason codes and bounded numeric
+  section counts, ceilings and minimum shortfalls through the same observation
+  route, including canonical ownership and original-speech preservation failures.
+  Candidate counts remain null unless an existing validation calculation supplies
+  them. Diagnostics never enter generated prompts or trigger additional calls.
+- Bounded `script_generation_observation` logs report canonical speech and section
+  counts around existing generation/repair stages, actual available provider
+  finish/model/usage fields, and configured/used call budgets. Missing provider
+  fields are null. Section identities and generated/source text are not retained
+  in these observations. Counts are observations, not grounding approval or proof
+  of a unique production cause; existing final quality and human-review gates apply.
+- These allowlisted events use the normal WARNING console path so the default
+  production uvicorn entrypoint retains them without enabling application or HTTP
+  client INFO logs, changing root logging, or adding handlers. WARNING here marks
+  operational visibility, not a failed quality gate. Per-section counts exclude
+  speech before the first section; the canonical total still includes that speech.
+- Provider HTTP failures emit the same bounded event with an `_error` stage before
+  propagating the original exception. Only HTTP status, a validated request ID from
+  `apim-request-id`/`x-request-id`/`x-ms-request-id`, and a bounded numeric
+  `Retry-After` in seconds are retained; unavailable or unsafe values are null.
+  Response bodies, reasons, URLs and other headers are never copied into this
+  event or prompts. Failed calls consume the existing call count without retry.
+
 #### No unspoken markup
 - No `[action]` or `[pause]` directives in the body
 - No inline instructions for TTS (use script metadata for tone/speed guidance)

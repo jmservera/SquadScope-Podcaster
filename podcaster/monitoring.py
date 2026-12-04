@@ -8,6 +8,7 @@ storage credentials.
 Endpoints:
   POST /api/generate              — validate payload and enqueue generation
   POST /api/review                — process review decisions
+  GET /api/publication-status     — authenticated exact-identity terminal delivery status
   GET /api/jobs                   — list recent jobs (paginated)
   GET /api/jobs/{id}              — job detail (manifest + derived status)
   GET /api/jobs/{id}/logs         — job logs (structured + runner state), level/search filter
@@ -34,9 +35,11 @@ import json
 import logging
 import os
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 
+from azure.core.exceptions import AzureError
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -54,8 +57,17 @@ from podcaster.auth import (
 from podcaster.credentials import CredentialStore
 from podcaster.failure_reporting import report_failure
 from podcaster.job_logs import LogLevel, read_logs
-from podcaster.jobs import ReplayCollisionError, failed_response, run_generation_job
-from podcaster.orchestration import process_review_decision
+from podcaster.jobs import (
+    SCRIPT_QUALITY_REJECTED,
+    ReplayCollisionError,
+    ScriptGenerationFailed,
+    failed_response,
+    run_generation_job,
+)
+from podcaster.orchestration import (
+    prepare_owner_authorized_video_release,
+    process_review_decision,
+)
 from podcaster.podcast_config import PodcastConfigStore
 from podcaster.progress import (
     filter_events_since,
@@ -63,19 +75,58 @@ from podcaster.progress import (
     read_progress,
 )
 from podcaster.publication_state import latest_outcomes, read_evidence
+from podcaster.publication_status import PublicationStatusError, publication_status
 from podcaster.queue import enqueue_video_job
+from podcaster.review import ReviewBindingError, is_exact_script_job
 from podcaster.spotify_mode import (
     record_review_skip_outcome,
     review_publish_fields,
     spotify_audio_publish_enabled,
 )
 from podcaster.stage_progress import summarize as summarize_stage_progress
-from podcaster.storage import StorageBackend, create_storage_backend
-from podcaster.validation import validate_payload_details
+from podcaster.storage import StorageBackend, StorageUnavailableError, create_storage_backend
+from podcaster.validation import is_authorized, validate_payload_details
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Podcaster Job Monitor", version="0.1.0")
+
+@asynccontextmanager
+async def _private_recovery_lifespan(_app: FastAPI):
+    def reconcile_once():
+        from podcaster.queue import create_video_queue_backend
+        from podcaster.video.recovery import reconcile_pending
+
+        def queue_unavailable(_message: str) -> None:
+            raise RuntimeError("video queue backend unavailable")
+
+        try:
+            backend = create_video_queue_backend()
+        except Exception:
+            logger.warning("private recovery queue backend unavailable")
+            backend = None
+        send = backend.send_message if backend is not None else queue_unavailable
+        reconcile_pending(get_storage(), send, scoped_only=True)
+
+    async def reconcile_loop():
+        while True:
+            try:
+                await asyncio.to_thread(reconcile_once)
+            except Exception:
+                logger.warning("private recovery dispatch reconciliation failed")
+            await asyncio.sleep(60)
+
+    task = asyncio.create_task(reconcile_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title="Podcaster Job Monitor", version="0.1.0", lifespan=_private_recovery_lifespan)
 
 MAX_REQUEST_BODY = 1 * 1024 * 1024  # 1 MiB
 
@@ -559,10 +610,32 @@ async def api_generate(request: Request):
         return JSONResponse(status_code=400, content=response)
 
     try:
-        result = run_generation_job(payload, validation_warnings=validation.warnings or None)
+        # Worker thread: provider calls and 429 backoff must not block the event loop.
+        result = await asyncio.to_thread(
+            run_generation_job, payload, validation_warnings=validation.warnings or None
+        )
     except ReplayCollisionError:
         response = failed_response(["replay output already exists"])
         return JSONResponse(status_code=409, content=response)
+    except ScriptGenerationFailed as error:
+        if error.retry_after_seconds is not None:
+            return JSONResponse(
+                status_code=503,
+                content=failed_response(["chat provider temporarily unavailable; retry later"]),
+                headers={"Retry-After": str(error.retry_after_seconds)},
+            )
+        report_failure(
+            container="podcaster-api",
+            error_type="ScriptGenerationFailed",
+            error_message="LLM script generation failed in /api/generate",
+        )
+        reason = "script generation failed; no episode was produced"
+        if error.quality_reason:
+            reason += f"; {error.quality_reason}"
+        if error.quality_rejected:
+            reason = f"{SCRIPT_QUALITY_REJECTED}; {reason}"
+        response = failed_response([reason])
+        return JSONResponse(status_code=422 if error.quality_rejected else 502, content=response)
     except Exception:
         logger.exception("unhandled error in generation job")
         report_failure(
@@ -631,11 +704,18 @@ async def api_review(request: Request):
             notes=notes,
             run_url=run_url,
             publish_on_approval=publish_on_approval and not audio_publish_skipped,
+            script_sha256=payload.get("script_sha256"),
+            manifest_sha256=payload.get("manifest_sha256"),
+            provider_authorization=payload.get("provider_authorization"),
+            review_checks_confirmed=payload.get("review_checks_confirmed") is True,
+            media_review=payload.get("media_review"),
             storage=storage,
         )
         outcome = record_review_skip_outcome(
             storage, job_id, outcome, reviewed_at, audio_publish_skipped
         )
+    except ReviewBindingError:
+        return JSONResponse(status_code=409, content={"error": "review binding conflict"})
     except ValueError:
         logger.warning("review decision was rejected", exc_info=True)
         return JSONResponse(status_code=404, content={"error": "review request not found"})
@@ -670,6 +750,68 @@ async def api_review(request: Request):
             "manifest": outcome.manifest,
         },
     )
+
+
+@app.post("/api/video/owner-release", dependencies=[Depends(verify_auth)])
+async def api_owner_authorized_video_release(request: Request):
+    """Queue an exact W44/W45 private original through the standard outbox worker."""
+    authorization = request.headers.get("authorization", "")
+    credentials = get_credentials()
+    if not authorization.startswith("Bearer ") or credentials is None:
+        return JSONResponse(status_code=403, content={"error": "owner_jwt_required"})
+    try:
+        claims = verify_token(authorization[7:], credentials[2])
+    except Exception:
+        return JSONResponse(status_code=401, content={"error": "invalid_owner_jwt"})
+    if claims.get("sub") != "jmservera":
+        return JSONResponse(status_code=403, content={"error": "designated_owner_required"})
+
+    payload, error_response = await _read_json_object(request)
+    if error_response is not None:
+        return error_response
+    assert payload is not None
+    job_id = str(payload.get("job_id") or "").strip()
+    if not job_id:
+        return JSONResponse(status_code=400, content={"error": "job_id_required"})
+    try:
+        result = await asyncio.to_thread(
+            prepare_owner_authorized_video_release,
+            job_id,
+            owner=str(claims["sub"]),
+            storage=get_storage(),
+        )
+    except ReviewBindingError:
+        return JSONResponse(status_code=409, content={"error": "owner_release_binding_conflict"})
+    except ValueError:
+        return JSONResponse(status_code=404, content={"error": "owner_release_not_found"})
+    except Exception:
+        logger.exception("owner-authorized video release preparation failed")
+        report_failure(
+            container="podcaster-api",
+            error_type="OwnerReleaseEndpointError",
+            error_message="Unhandled error in /api/video/owner-release",
+        )
+        return JSONResponse(status_code=500, content={"error": "internal server error"})
+    return JSONResponse(status_code=202, content=result)
+
+
+@app.get("/api/publication-status")
+def api_publication_status(request: Request):
+    # Machine-to-machine status never honors the monitoring UI's local auth bypass.
+    if not is_authorized(dict(request.headers)):
+        return JSONResponse(status_code=401, content={"error": "unauthorized"})
+    try:
+        values = request.query_params
+        if len(values.multi_items()) > 7 or any(len(values.getlist(key)) != 1 for key in values):
+            raise PublicationStatusError("invalid_query", 400)
+        response = publication_status(get_storage(), dict(values))
+    except PublicationStatusError as exc:
+        return JSONResponse(status_code=exc.status, content={"error": exc.code})
+    except (ValueError, UnicodeDecodeError):
+        return JSONResponse(status_code=400, content={"error": "invalid_evidence_or_query"})
+    except (OSError, AzureError, StorageUnavailableError):
+        return JSONResponse(status_code=503, content={"error": "status_unavailable"})
+    return JSONResponse(content=response, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/jobs", response_model=JobListResponse, dependencies=[Depends(verify_auth)])
@@ -994,6 +1136,26 @@ def enqueue_video(job_id: str):
     if manifest is None:
         raise HTTPException(status_code=500, detail="Manifest is corrupt")
 
+    from podcaster.video.recovery import RecoveryDenied, private_original, scoped_epoch
+
+    if private_original(job_id):
+        if get_credentials() is None and not (
+            os.environ.get("MONITORING_API_KEY") or os.environ.get("PODCASTER_API_KEY")
+        ):
+            raise HTTPException(status_code=403, detail="Authenticated recovery required")
+        try:
+            epoch_id = scoped_epoch(storage, job_id)
+        except RecoveryDenied as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _dispatch_private_recovery(storage, job_id, epoch_id)
+        return {"job_id": job_id, "epoch_id": epoch_id, "status": "dispatched_private_only"}
+
+    if is_exact_script_job(manifest):
+        raise HTTPException(
+            status_code=409,
+            detail="Exact-script video requires a completed-media-bound human review route",
+        )
+
     try:
         enqueued = enqueue_video_job(job_id)
     except Exception:
@@ -1008,6 +1170,32 @@ def enqueue_video(job_id: str):
 
     logger.info("manual video enqueue succeeded job_id=%s", job_id)
     return {"job_id": job_id, "enqueued": True}
+
+
+def _dispatch_private_recovery(storage: StorageBackend, job_id: str, epoch_id: str) -> None:
+    from podcaster.queue import create_video_queue_backend
+    from podcaster.video.recovery import RecoveryDenied, reconcile_dispatch
+
+    try:
+        backend = create_video_queue_backend()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"epoch_id": epoch_id, "error": "Video queue unavailable"},
+        ) from exc
+    if backend is None:
+        raise HTTPException(
+            status_code=503, detail={"epoch_id": epoch_id, "error": "Video queue unavailable"}
+        )
+    try:
+        reconcile_dispatch(storage, job_id, epoch_id, backend.send_message)
+    except RecoveryDenied as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"epoch_id": epoch_id, "error": "Dispatch pending reconciliation"},
+        ) from exc
 
 
 @app.get("/healthz")

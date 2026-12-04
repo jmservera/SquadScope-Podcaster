@@ -38,6 +38,61 @@ def _storage(tmp_path: Path) -> LocalStorageBackend:
     return LocalStorageBackend(tmp_path / "storage", "https://blob.example")
 
 
+def test_explicit_editor_heartbeat_survives_long_render_without_visibility_grant(tmp_path):
+    from podcaster.video.editor import acquire_or_renew_lease, read_lease
+
+    storage = _storage(tmp_path)
+    current = datetime.now(timezone.utc)
+    started = current
+    editor = acquire_or_renew_lease(storage, "job", "render", now=current)
+    guard = VideoOwnershipGuard.acquire(
+        storage,
+        "job",
+        owner="video-runner",
+        execution_id="render",
+        visibility_expires_at=current + timedelta(seconds=900),
+        lease_expires_at=editor.expires_at,
+        now=lambda: current,
+    )
+    original_claim = guard.claim
+    for seconds in range(300, 2701, 300):
+        current = started + timedelta(seconds=seconds)
+        guard.renew_editor(storage)
+        guard.refresh_visibility(current + timedelta(seconds=900))
+        guard.assert_current()
+        assert read_lease(storage, "job").claimed_at == started
+        assert guard.claim == original_claim
+    assert read_lease(storage, "job").expires_at > started + timedelta(minutes=45)
+
+
+@pytest.mark.parametrize("loss", ["editor", "downstream", "expired"])
+def test_editor_heartbeat_never_revives_or_bypasses_a_lost_claim(tmp_path, loss):
+    from podcaster.video.editor import acquire_or_renew_lease, editor_lease_blob_path
+
+    storage = _storage(tmp_path)
+    current = datetime.now(timezone.utc)
+    editor = acquire_or_renew_lease(storage, "job", "render", now=current)
+    guard = VideoOwnershipGuard.acquire(
+        storage,
+        "job",
+        owner="video-runner",
+        execution_id="render",
+        visibility_expires_at=current + timedelta(seconds=900),
+        lease_expires_at=editor.expires_at,
+        now=lambda: current,
+    )
+    if loss == "editor":
+        acquire_or_renew_lease(storage, "job", "successor", now=current + timedelta(seconds=1801))
+    elif loss == "downstream":
+        _force_takeover(storage, "job")
+    else:
+        current += timedelta(seconds=901)
+    before = storage.get_bytes(editor_lease_blob_path("job"))
+    with pytest.raises(OwnershipError):
+        guard.renew_editor(storage)
+    assert storage.get_bytes(editor_lease_blob_path("job")) == before
+
+
 def _claim(
     storage: LocalStorageBackend,
     *,
@@ -95,6 +150,77 @@ def _successor_guard(
         ),
         now=previous.now,
     )
+
+
+def test_queue_visibility_renewal_never_extends_separate_editor_lease(tmp_path):
+    storage = _storage(tmp_path)
+    at = datetime.now(timezone.utc)
+    guard = _claim(storage, now=at)
+    guard.refresh_visibility(at + timedelta(minutes=20))
+    current = json.loads(storage.get_bytes(ownership_path("job")))["claim"]
+    assert current["visibility_expires_at"] == (at + timedelta(minutes=20)).isoformat().replace(
+        "+00:00", "Z"
+    )
+    assert current["lease_expires_at"] == (at + timedelta(minutes=5)).isoformat().replace(
+        "+00:00", "Z"
+    )
+    _force_takeover(storage, "job")
+    with pytest.raises(OwnershipError):
+        guard.refresh_visibility(at + timedelta(minutes=30))
+
+
+def test_clipped_editor_expiry_survives_multiple_queue_renewals(tmp_path):
+    storage = _storage(tmp_path)
+    at = datetime.now(timezone.utc)
+    clock = [at]
+    guard = VideoOwnershipGuard.acquire(
+        storage,
+        "job",
+        owner="video-runner",
+        execution_id="execution-1",
+        visibility_expires_at=at + timedelta(minutes=15),
+        lease_expires_at=at + timedelta(minutes=30),
+        now=lambda: clock[0],
+    )
+    clock[0] = at + timedelta(minutes=13, seconds=20)
+    guard.refresh_visibility(clock[0] + timedelta(minutes=15))
+    clock[0] = at + timedelta(minutes=26, seconds=40)
+    guard.refresh_visibility(clock[0] + timedelta(minutes=15))
+    claim = json.loads(storage.get_bytes(ownership_path("job")))["claim"]
+    assert datetime.fromisoformat(
+        claim["lease_expires_at"].replace("Z", "+00:00")
+    ) == at + timedelta(minutes=30)
+    assert datetime.fromisoformat(
+        claim["editor_expires_at"].replace("Z", "+00:00")
+    ) == at + timedelta(minutes=30)
+    clock[0] = at + timedelta(minutes=30)
+    with pytest.raises(OwnershipError, match="expired"):
+        guard.assert_current()
+    with pytest.raises(OwnershipError, match="expired"):
+        guard.refresh_visibility(clock[0] + timedelta(minutes=15))
+
+
+def test_explicit_editor_renewal_can_extend_clipped_authority(tmp_path):
+    storage = _storage(tmp_path)
+    at = datetime.now(timezone.utc)
+    guard = VideoOwnershipGuard.acquire(
+        storage,
+        "job",
+        owner="video-runner",
+        execution_id="execution-1",
+        visibility_expires_at=at + timedelta(minutes=15),
+        lease_expires_at=at + timedelta(minutes=30),
+        now=lambda: at,
+    )
+    guard.refresh_lease(at + timedelta(minutes=45))
+    guard.refresh_visibility(at + timedelta(minutes=25))
+    claim = json.loads(storage.get_bytes(ownership_path("job")))["claim"]
+    assert datetime.fromisoformat(
+        claim["lease_expires_at"].replace("Z", "+00:00")
+    ) == at + timedelta(minutes=25)
+    assert datetime.fromisoformat(
+        claim["editor_expires_at"].replace("Z", "+00:00")
+    ) == at + timedelta(minutes=45)
 
 
 def _notification_outbox(

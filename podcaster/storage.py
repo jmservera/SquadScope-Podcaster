@@ -1,20 +1,28 @@
 from __future__ import annotations
 
 import errno
+import hashlib
+import json
 import logging
 import os
 import stat
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import formatdate
+from http.client import HTTPException
 from pathlib import Path
+from threading import RLock
 from typing import Callable, Protocol
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from werkzeug.utils import secure_filename
 
@@ -24,6 +32,90 @@ DOWNLOAD_METHOD_USER_DELEGATION_SAS = "azure_ad_user_delegation_sas"
 DOWNLOAD_METHOD_LOCAL_LOCATOR = "local_filesystem_locator"
 
 logger = logging.getLogger(__name__)
+_VERIFIED_BYTE_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_VERIFIED_CACHE_MAX_ENTRIES = 64
+_operation_deadline: ContextVar[float | None] = ContextVar(
+    "storage_operation_deadline", default=None
+)
+
+
+@contextmanager
+def storage_operation_budget(timeout_seconds: float):
+    """Constrain nested transport/token calls to one owned operation's deadline."""
+    deadline = time.monotonic() + timeout_seconds
+    existing = _operation_deadline.get()
+    token = _operation_deadline.set(min(existing, deadline) if existing is not None else deadline)
+    try:
+        yield
+    finally:
+        _operation_deadline.reset(token)
+
+
+def _request_timeout(default: float) -> float:
+    deadline = _operation_deadline.get()
+    remaining = default if deadline is None else min(default, deadline - time.monotonic())
+    if remaining <= 0:
+        raise TimeoutError("storage transport has no remaining operation budget")
+    return remaining
+
+
+def _object_class(path: str) -> str:
+    if path.startswith("video-jobs/"):
+        if "/intermediates/" in path:
+            return "intermediate_checkpoint"
+        if path.endswith(".manifest.json"):
+            return "terminal_clip_manifest"
+        if path.endswith("clipset.json"):
+            return "immutable_clipset"
+    if path.endswith(".mp3"):
+        return "original_mp3"
+    if path.endswith(".wav"):
+        return "original_wav"
+    return {
+        "manifest.json": "job_manifest",
+        "script.txt": "reviewed_script",
+        "editor.lease.json": "editor_lease_record",
+        "downstream-ownership.json": "downstream_ownership_record",
+    }.get(path.rsplit("/", 1)[-1], "checkpoint_or_other")
+
+
+@contextmanager
+def _storage_request(verb: str, object_class: str, *, socket_timeout: float = 30):
+    """Log allowlisted request facts only; never URLs, paths, headers or errors."""
+    if _operation_deadline.get() is None:
+        yield {}
+        return
+    started = time.monotonic()
+    facts: dict[str, object] = {
+        "verb": verb,
+        "object_class": object_class,
+        "client_timeout_seconds": round(_request_timeout(socket_timeout), 3),
+    }
+    logger.info("storage_operation phase=start facts=%s", json.dumps(facts, sort_keys=True))
+    try:
+        yield facts
+    except Exception as exc:
+        facts["error_type"] = type(exc).__name__
+        raise
+    finally:
+        facts["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        logger.info("storage_operation phase=end facts=%s", json.dumps(facts, sort_keys=True))
+
+
+def _response_facts(facts: dict[str, object], response: object) -> None:
+    facts["status"] = getattr(response, "status", getattr(response, "code", None))
+    headers = getattr(response, "headers", {})
+    request_id = headers.get("x-ms-request-id")
+    if (
+        isinstance(request_id, str)
+        and len(request_id) <= 128
+        and all(c.isascii() and (c.isalnum() or c == "-") for c in request_id)
+    ):
+        facts["storage_service_request_id"] = request_id
+
+
+class StorageUnavailableError(RuntimeError):
+    """A storage transport or managed-identity dependency could not be read."""
 
 
 @dataclass(frozen=True)
@@ -461,6 +553,20 @@ class AzureBlobStorageBackend:
         self._account_url = normalize_artifact_base_url(account_url)
         self._account_name = _account_name_from_url(self._account_url)
         self._sas_command_runner = sas_command_runner or _az_sas_command_runner
+        self._verified_reads: OrderedDict[tuple[str, str, int], tuple[str, bytes]] = OrderedDict()
+        self._verified_reads_bytes = 0
+        self._verified_blob_etags: OrderedDict[tuple[str, str, int], str] = OrderedDict()
+        self._verified_cache_lock = RLock()
+        self._verified_cache_pid = os.getpid()
+
+    def _ensure_process_local_cache(self) -> None:
+        process_id = os.getpid()
+        if self._verified_cache_pid != process_id:
+            self._verified_reads = OrderedDict()
+            self._verified_reads_bytes = 0
+            self._verified_blob_etags = OrderedDict()
+            self._verified_cache_lock = RLock()
+            self._verified_cache_pid = process_id
 
     def put_bytes(self, path: str, content: bytes, content_type: str) -> StoredArtifact:
         safe_path = _safe_blob_path(path)
@@ -501,19 +607,99 @@ class AzureBlobStorageBackend:
             method="PUT",
             headers=headers,
         )
-        try:
-            with urlopen(request, timeout=30):
-                return
-        except HTTPError as exc:
-            if exc.code == 412:
-                raise
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
-            raise RuntimeError(f"blob upload failed for {path}: HTTP {exc.code} {detail}") from exc
+        with _storage_request("PUT", _object_class(path)) as facts:
+            try:
+                with urlopen(request, timeout=_request_timeout(30)) as response:
+                    _response_facts(facts, response)
+                    return
+            except HTTPError as exc:
+                _response_facts(facts, exc)
+                if exc.code == 412:
+                    raise
+                raise StorageUnavailableError(f"blob upload failed: HTTP {exc.code}") from exc
 
     def get_bytes(self, path: str) -> bytes | None:
         safe_path = _safe_blob_path(path)
         content, _etag = self._get_blob_state(safe_path)
         return content
+
+    def get_verified_bytes(self, path: str, sha256: str, size_bytes: int) -> bytes:
+        """Verify media bytes; cache only objects that fit the bounded memory budget."""
+        self._ensure_process_local_cache()
+        safe_path = _safe_blob_path(path)
+        key = (safe_path, sha256, size_bytes)
+        cacheable = size_bytes <= _VERIFIED_BYTE_CACHE_MAX_BYTES
+        cached = None
+        if cacheable:
+            with self._verified_cache_lock:
+                cached = self._verified_reads.get(key)
+                if cached is not None:
+                    self._verified_reads.move_to_end(key)
+        content, etag = self._get_blob_state(
+            safe_path, if_none_match=cached[0] if cached is not None else None
+        )
+        if content is None and cached is not None and etag == cached[0]:
+            return cached[1]
+        if (
+            content is None
+            or len(content) != size_bytes
+            or hashlib.sha256(content).hexdigest() != sha256
+        ):
+            raise StorageUnavailableError("verified original media is missing or changed")
+        if cacheable and etag and not etag.startswith("W/"):
+            with self._verified_cache_lock:
+                previous = self._verified_reads.pop(key, None)
+                if previous is not None:
+                    self._verified_reads_bytes -= len(previous[1])
+                self._verified_reads[key] = (etag, content)
+                self._verified_reads_bytes += len(content)
+                while (
+                    len(self._verified_reads) > _VERIFIED_CACHE_MAX_ENTRIES
+                    or self._verified_reads_bytes > _VERIFIED_BYTE_CACHE_MAX_BYTES
+                ):
+                    _, (_, evicted) = self._verified_reads.popitem(last=False)
+                    self._verified_reads_bytes -= len(evicted)
+        return content
+
+    def verify_blob_sha256(self, path: str, sha256: str, size_bytes: int) -> None:
+        """Verify large immutable objects on disk and cache only a bounded ETag proof."""
+        self._ensure_process_local_cache()
+        safe_path = _safe_blob_path(path)
+        key = (safe_path, sha256, size_bytes)
+        actual_size, etag = self._blob_properties(safe_path)
+        if actual_size != size_bytes:
+            raise StorageUnavailableError("verified original media is missing or changed")
+        with self._verified_cache_lock:
+            cached_etag = self._verified_blob_etags.get(key)
+            if etag and not etag.startswith("W/") and etag == cached_etag:
+                self._verified_blob_etags.move_to_end(key)
+                return
+
+        scratch = Path(".scratch") / "video-recovery"
+        scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target = scratch / f"{uuid4().hex}.mp4"
+        try:
+            if not self.download_file(safe_path, target):
+                raise StorageUnavailableError("verified original media is missing or changed")
+            digest = hashlib.sha256()
+            actual_size = 0
+            with target.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+                    actual_size += len(block)
+            if actual_size != size_bytes or digest.hexdigest() != sha256:
+                raise StorageUnavailableError("verified original media is missing or changed")
+            final_size, final_etag = self._blob_properties(safe_path)
+            if final_size != size_bytes or final_etag != etag:
+                raise StorageUnavailableError("verified original media changed during verification")
+            if etag and not etag.startswith("W/"):
+                with self._verified_cache_lock:
+                    self._verified_blob_etags[key] = etag
+                    self._verified_blob_etags.move_to_end(key)
+                    while len(self._verified_blob_etags) > _VERIFIED_CACHE_MAX_ENTRIES:
+                        self._verified_blob_etags.popitem(last=False)
+        finally:
+            target.unlink(missing_ok=True)
 
     def update_bytes(
         self,
@@ -550,7 +736,9 @@ class AzureBlobStorageBackend:
             f"conditional blob update failed for {safe_path}: concurrent updates did not settle"
         )
 
-    def _get_blob_state(self, safe_path: str) -> tuple[bytes | None, str | None]:
+    def _get_blob_state(
+        self, safe_path: str, *, if_none_match: str | None = None
+    ) -> tuple[bytes | None, str | None]:
         encoded_path = "/".join(quote(part, safe="") for part in safe_path.split("/"))
         token = self._credential.get_token("https://storage.azure.com/.default")
         request = Request(
@@ -562,16 +750,22 @@ class AzureBlobStorageBackend:
                 "x-ms-version": "2023-11-03",
             },
         )
-        try:
-            with urlopen(request, timeout=30) as response:
-                return response.read(), response.headers.get("ETag")
-        except HTTPError as exc:
-            if exc.code == 404:
-                return None, None
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
-            raise RuntimeError(
-                f"blob read failed for {safe_path}: HTTP {exc.code} {detail}"
-            ) from exc
+        if if_none_match is not None:
+            request.add_header("If-None-Match", if_none_match)
+        with _storage_request("GET", _object_class(safe_path)) as facts:
+            try:
+                with urlopen(request, timeout=_request_timeout(30)) as response:
+                    _response_facts(facts, response)
+                    return response.read(), response.headers.get("ETag")
+            except HTTPError as exc:
+                _response_facts(facts, exc)
+                if exc.code == 304 and if_none_match is not None:
+                    return None, if_none_match
+                if exc.code == 404:
+                    return None, None
+                raise StorageUnavailableError(f"blob read failed: HTTP {exc.code}") from exc
+            except (OSError, HTTPException) as exc:
+                raise StorageUnavailableError("blob read failed") from exc
 
     def list_blobs(self, prefix: str, *, limit: int = 10) -> list[str]:
         safe_prefix = _safe_blob_prefix(prefix)
@@ -637,7 +831,7 @@ class AzureBlobStorageBackend:
             f"{self._account_url}/{self._container_name}?{urlencode(values)}",
             method="GET",
             headers={
-                "Authorization": f"Bearer {token.token}",
+                "Authorization": f"Bearer {token}",
                 "x-ms-date": formatdate(timeval=None, localtime=False, usegmt=True),
                 "x-ms-version": "2023-11-03",
             },
@@ -743,6 +937,11 @@ class AzureBlobStorageBackend:
         size) before the local copy is deleted (issue #410 upload safety).
         """
         safe_path = _safe_blob_path(path)
+        size, _etag = self._blob_properties(safe_path)
+        return size
+
+    def _blob_properties(self, safe_path: str) -> tuple[int | None, str | None]:
+        """Return a blob's size and ETag using a body-free HEAD request."""
         encoded_path = "/".join(quote(part, safe="") for part in safe_path.split("/"))
         token = self._credential.get_token("https://storage.azure.com/.default")
         request = Request(
@@ -757,13 +956,16 @@ class AzureBlobStorageBackend:
         try:
             with urlopen(request, timeout=30) as response:
                 length = response.headers.get("Content-Length")
-                return int(length) if length is not None else None
+                return (
+                    int(length) if length is not None else None,
+                    response.headers.get("ETag"),
+                )
         except HTTPError as exc:
             if exc.code == 404:
-                return None
+                return None, None
             detail = exc.read().decode("utf-8", errors="replace")[:500] if exc.fp else ""
             raise RuntimeError(
-                f"blob size probe failed for {safe_path}: HTTP {exc.code} {detail}"
+                f"blob properties probe failed for {safe_path}: HTTP {exc.code} {detail}"
             ) from exc
 
     def _sdk_blob_client(self, safe_path: str):
@@ -1158,9 +1360,7 @@ class ManagedIdentityTokenCredential:
             scopes[0] if scopes else "https://storage.azure.com/.default"
         )
         token_payload = _request_managed_identity_token(resource)
-        token = token_payload.get("access_token")
-        if not isinstance(token, str) or not token:
-            raise RuntimeError("managed identity token response did not include an access token")
+        token = _managed_identity_access_token(token_payload)
         _token_expires_on(token_payload)
         return token
 
@@ -1182,10 +1382,21 @@ class _SdkBlobCredential:
         scope = scopes[0] if scopes else "https://storage.azure.com/.default"
         resource = _managed_identity_resource(scope)
         payload = _request_managed_identity_token(resource)
-        token = payload.get("access_token")
-        if not isinstance(token, str) or not token:
-            raise RuntimeError("managed identity token response did not include an access token")
+        token = _managed_identity_access_token(payload)
         return AccessToken(token, _token_expires_on(payload))
+
+
+def _managed_identity_access_token(payload: dict[str, object]) -> str:
+    token = payload.get("access_token")
+    if not isinstance(token, str) or not token:
+        raise StorageUnavailableError(
+            "managed identity token response did not include an access token"
+        )
+    if any(not 33 <= ord(char) <= 126 for char in token):
+        raise StorageUnavailableError(
+            "managed identity token response included an invalid access token"
+        )
+    return token
 
 
 def _managed_identity_resource(scope: str) -> str:
@@ -1224,8 +1435,10 @@ def _request_managed_identity_token(resource: str) -> dict[str, object]:
 
     for attempt in range(1, max_attempts + 1):
         try:
-            with urlopen(request, timeout=10) as response:
-                payload = json.loads(response.read().decode("utf-8"))
+            with _storage_request("GET", "managed_identity_token", socket_timeout=10) as facts:
+                with urlopen(request, timeout=_request_timeout(10)) as response:
+                    facts["status"] = getattr(response, "status", None)
+                    payload = json.loads(response.read().decode("utf-8"))
         except HTTPError as exc:
             if exc.code in retryable_status_codes and attempt < max_attempts:
                 delay = backoff_delays[attempt - 1]
@@ -1239,35 +1452,33 @@ def _request_managed_identity_token(resource: str) -> dict[str, object]:
                 )
                 if exc.fp:
                     exc.close()
-                time.sleep(delay)
+                time.sleep(min(delay, _request_timeout(delay)))
                 continue
-            try:
-                detail = exc.read().decode("utf-8", errors="replace")[:500] if exc.fp else ""
-            finally:
-                if exc.fp:
-                    exc.close()
-            raise RuntimeError(
-                f"managed identity token request failed: HTTP {exc.code} {exc.reason}; {detail}"
+            if exc.fp:
+                exc.close()
+            raise StorageUnavailableError(
+                f"managed identity token request failed: HTTP {exc.code}"
             ) from exc
-        except URLError as exc:
+        except (OSError, HTTPException) as exc:
             if attempt < max_attempts:
                 delay = backoff_delays[attempt - 1]
                 logger.warning(
                     "managed identity token request retrying after network error on attempt "
-                    "%s/%s; sleeping %.0fs: %s",
+                    "%s/%s; sleeping %.0fs",
                     attempt,
                     max_attempts,
                     delay,
-                    exc.reason,
                 )
-                time.sleep(delay)
+                time.sleep(min(delay, _request_timeout(delay)))
                 continue
-            raise RuntimeError(f"managed identity token request failed: {exc.reason}") from exc
+            raise StorageUnavailableError("managed identity token request failed") from exc
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise StorageUnavailableError("managed identity token response was invalid") from exc
         if not isinstance(payload, dict):
-            raise RuntimeError("managed identity token response was not a JSON object")
+            raise StorageUnavailableError("managed identity token response was not a JSON object")
         return payload
 
-    raise RuntimeError("managed identity token request failed after retries")
+    raise StorageUnavailableError("managed identity token request failed after retries")
 
 
 def _token_expires_on(payload: dict[str, object]) -> int:
@@ -1281,7 +1492,7 @@ def _token_expires_on(payload: dict[str, object]) -> int:
         return int(time.time()) + expires_in
     if isinstance(expires_in, str) and expires_in.isdigit():
         return int(time.time()) + int(expires_in)
-    raise RuntimeError("managed identity token response did not include an expiry")
+    raise StorageUnavailableError("managed identity token response did not include an expiry")
 
 
 def _safe_blob_path(path: str) -> str:

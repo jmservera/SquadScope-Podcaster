@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 from podcaster.audio import (
-    MAX_FILE_SIZE_BYTES_MP3,
     AudioMetadata,
     compute_segment_timeline,
     normalize_audio,
@@ -36,6 +35,40 @@ def test_valid_audio_metadata_passes() -> None:
     assert result.to_manifest()["metadata"]["duration_seconds"] == 599.0
 
 
+def _mp3(duration: float, size: int) -> AudioMetadata:
+    return AudioMetadata(
+        duration_seconds=duration,
+        loudness_lufs=-16.0,
+        sample_rate_hz=44100,
+        bitrate_bps=192000,
+        channels=1,
+        content_type="audio/mpeg",
+        byte_length=size,
+        sha256="d" * 64,
+    )
+
+
+def test_w45_489_seconds_at_192kbps_passes() -> None:
+    result = validate_audio_metadata(_mp3(489.5, 11_749_502))
+
+    assert result.ready is True
+    assert result.errors == []
+
+
+def test_audio_file_size_is_not_gated() -> None:
+    result = validate_audio_metadata(_mp3(600.0, 500 * 1024 * 1024))
+
+    assert result.ready is True
+    assert not any("size" in e for e in result.errors)
+
+
+def test_over_duration_still_fails_even_if_size_fits() -> None:
+    result = validate_audio_metadata(_mp3(601.0, 11_749_502))
+
+    assert result.ready is False
+    assert "audio duration must not exceed 10 minutes without manual override" in result.errors
+
+
 def test_overlong_oversized_audio_fails_without_override() -> None:
     result = validate_audio_metadata(
         AudioMetadata(
@@ -45,7 +78,7 @@ def test_overlong_oversized_audio_fails_without_override() -> None:
             bitrate_bps=64000,
             channels=1,
             content_type="audio/mpeg",
-            byte_length=MAX_FILE_SIZE_BYTES_MP3 + 1,
+            byte_length=500 * 1024 * 1024,
             sha256="b" * 64,
         )
     )
@@ -53,7 +86,7 @@ def test_overlong_oversized_audio_fails_without_override() -> None:
     assert result.ready is False
     assert result.status == "failed"
     assert "audio duration must not exceed 10 minutes without manual override" in result.errors
-    assert "audio file size must be under 10 MB" in result.errors
+    assert not any("size" in e for e in result.errors)
 
 
 def test_overlong_audio_with_override_records_warning() -> None:

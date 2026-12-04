@@ -4,7 +4,8 @@ import hashlib
 import json
 import logging
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -12,7 +13,16 @@ from urllib.parse import urlparse
 from podcaster.article_validation import validate_article_inputs
 from podcaster.artifact_access import ACCESS_MODEL, artifact_access_metadata
 from podcaster.audio import placeholder_audio_validation
-from podcaster.claim_extraction import claims_to_ledger_json, extract_claims
+from podcaster.claim_extraction import (
+    FULL_REGENERATION_START_DEADLINE_SECONDS,
+    GROUNDING_REPAIR_DEADLINE_SECONDS,
+    GROUNDING_REPAIRS_UNCONDITIONAL,
+    MAX_GROUNDING_REPAIRS,
+    MAX_TARGETED_REPAIRS,
+    ClaimGroundingError,
+    claims_to_ledger_json,
+    extract_claims,
+)
 from podcaster.config import HistoricalContext, PodcastConfig, ScriptDirections
 from podcaster.costs import (
     USD_ZERO,
@@ -24,12 +34,38 @@ from podcaster.costs import (
     update_monthly_ledger,
 )
 from podcaster.generation import checksum, generate_artifacts, manifest_bytes
+from podcaster.grounding_gate import (
+    MODE_AUDIT,
+    MODE_BOTH,
+    MODE_CONSTRUCT,
+    apply_gate_provenance,
+    check_script,
+    claims_from_result,
+    enforce,
+    grounding_mode,
+    requested_word_bounds,
+    run_advisory,
+    to_grounding_error,
+)
 from podcaster.prior_episodes import fetch_prior_episode_themes
+from podcaster.provider_filter import FilterSafetyError
 from podcaster.publication_state import canonical_identity_requested
-from podcaster.queue import enqueue_synthesis_job
-from podcaster.script_gen import ScriptGenConfig, generate_script
-from podcaster.sections import parse_script_sections, sections_to_metadata
+from podcaster.review import (
+    PROVIDER_TTS_BLOCKERS,
+    content_snapshot_sha256,
+    provider_settings_sha256,
+)
+from podcaster.script_gen import (
+    ProviderRetriableError,
+    ScriptGenConfig,
+    ScriptQualityError,
+    generate_script,
+    repair_turns_in_script,
+    spoken_turns,
+)
+from podcaster.sections import SectionValidationError, parse_script_sections, sections_to_metadata
 from podcaster.storage import StorageBackend, StoredArtifact, create_storage_backend
+from podcaster.tts import load_tts_config
 from podcaster.validation import RESPONSE_KEYS
 
 _REPLAY_IDENTITY_FIELDS = (
@@ -43,6 +79,7 @@ _REPLAY_IDENTITY_FIELDS = (
     "language",
     "music_mix",
     "podcast_config",
+    "regeneration",
     "script_directions",
     "source_artifacts",
     "spotify_publish",
@@ -61,8 +98,72 @@ class MonthlyBudgetExceeded(RuntimeError):
         self.budget = budget
 
 
+# Machine-readable marker (first errors[] entry) for deterministic, non-mutating rejections.
+SCRIPT_QUALITY_REJECTED = "script_quality_rejected"
+# Fixed text: SectionValidationError messages can embed generated section titles.
+SECTION_VALIDATION_DIAGNOSTIC = "generated script failed section validation"
+
+
+class ScriptGenerationFailed(RuntimeError):
+    """Raised when a configured LLM script generation fails for a publishable job."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        quality_reason: str | None = None,
+        quality_rejected: bool = False,
+        retry_after_seconds: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+        self.quality_reason = quality_reason
+        self.quality_rejected = quality_rejected
+
+
 class ReplayCollisionError(RuntimeError):
     """Raised when immutable generation inputs already own a job namespace."""
+
+
+def _release_failed_reservation(
+    storage: StorageBackend,
+    job_id: str,
+    monthly_path: str,
+    month: str,
+    *,
+    preserve_replay: bool = False,
+) -> bool:
+    """Release replay inputs and the reserved ledger slot of a failed job.
+
+    Returns True only when cleanup was confirmed; storage errors are logged and
+    reported as False so callers never claim a clean deterministic rejection.
+
+    Without this the create-only replay reservation would return 409 for every
+    identical re-run of a job that never produced an episode.
+    """
+
+    def drop_entry(content: bytes | None) -> bytes:
+        ledger = load_monthly_ledger(content, month=month)
+        episodes = ledger.get("episodes")
+        if isinstance(episodes, list):
+            episodes[:] = [
+                e for e in episodes if not (isinstance(e, dict) and e.get("job_id") == job_id)
+            ]
+        return manifest_bytes(ledger)
+
+    # Drop the ledger slot while the replay guard is still held, then delete only
+    # the exact reserved input keys (never a raw prefix, which on blob backends
+    # would also match the sibling ``-dry-run`` job), with replay.json last.
+    input_prefix = f"jobs/{job_id}/inputs"
+    try:
+        storage.update_bytes(monthly_path, "application/json; charset=utf-8", drop_entry)
+        if not preserve_replay:
+            for name in ("article.txt", "summary.txt", "replay.json"):
+                storage.delete_blob(f"{input_prefix}/{name}")
+    except Exception:
+        logging.exception("failed to release reservation for failed job job_id=%s", job_id)
+        return False
+    return True
 
 
 def _canonical_replay_inputs(payload: dict[str, Any]) -> dict[str, Any]:
@@ -110,6 +211,11 @@ def _summary_bytes(payload: dict[str, Any]) -> bytes | None:
     return summary.encode("utf-8")
 
 
+def _assert_no_filter_failure(storage: StorageBackend, job_id: str) -> None:
+    if storage.get_bytes(f"jobs/{job_id}/filter-failure.json") is not None:
+        raise ReplayCollisionError("filtering failure is terminal for this job identity")
+
+
 def _reserve_replay_inputs(
     storage: StorageBackend,
     job_id: str,
@@ -125,6 +231,7 @@ def _reserve_replay_inputs(
     article_path = f"{input_prefix}/article.txt" if article_bytes is not None else None
     summary_path = f"{input_prefix}/summary.txt" if summary_bytes is not None else None
     replay_path = f"{input_prefix}/replay.json"
+    _assert_no_filter_failure(storage, job_id)
     replay_metadata = {
         "schema_version": "squadscope-podcaster-replay-input-v1",
         "identity_sha256": identity_sha256,
@@ -185,6 +292,7 @@ def run_generation_job(
     enqueue: Callable[[str], bool] | None = None,
     validation_warnings: list[str] | None = None,
 ) -> JobResult:
+    """Stage generation once; ``enqueue`` remains accepted for caller compatibility only."""
     current = now or datetime.now(timezone.utc)
     expires_at = (
         (current + timedelta(days=7)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -255,7 +363,8 @@ def run_generation_job(
                 monthly_path, "application/json; charset=utf-8", reserve_monthly_budget
             )
         except MonthlyBudgetExceeded as exc:
-            storage.delete_prefix(f"jobs/{job_id}")
+            for name in ("article.txt", "summary.txt", "replay.json"):
+                storage.delete_blob(f"jobs/{job_id}/inputs/{name}")
             logging.warning(
                 "podcaster job blocked by monthly budget job_id=%s week=%s "
                 "projected_episode_count=%s projected_monthly_spend_usd=%s",
@@ -285,6 +394,7 @@ def run_generation_job(
     llm_script: str | None = None
     llm_sections_json: str | None = None
     llm_claims_json: str | None = None
+    grounding_info: dict[str, Any] = {"mode": MODE_AUDIT}
     llm_generation_engine = "local-deterministic-placeholder"
     script_directions = ScriptDirections.from_payload(payload)
     historical_context: HistoricalContext | None = (
@@ -314,18 +424,219 @@ def run_generation_job(
         script_config = ScriptGenConfig.from_env()
         if script_config.ready:
             try:
-                llm_script = generate_script(
-                    week=str(payload["week"]),
-                    article_title=str(payload.get("article_title") or ""),
-                    article_url=str(payload["article_url"]),
-                    article_content=payload["article_content"],
-                    article_sha256=str(payload.get("article_sha256") or ""),
-                    config=script_config,
-                    podcast_config=podcast_config,
-                    script_directions=script_directions,
-                    historical_context=historical_context,
-                    breaking_news=payload.get("breaking_news") or None,
+                previous_script = None
+                repair_feedback = None
+                repair_error: ClaimGroundingError | None = None
+                full_repairs = 0
+                rounds = 0
+                targeted_repairs = 0
+                grounding_started = time.monotonic()
+                gate_mode = grounding_mode()
+                grounding_info["mode"] = gate_mode
+                gate_language = str(payload.get("language") or "en")
+                gate_bounds = requested_word_bounds(script_directions)
+                logging.info(
+                    "grounding mode=%s word_bounds=%s",
+                    gate_mode,
+                    "none"
+                    if gate_bounds is None
+                    else "min_only"
+                    if gate_bounds[1] is None
+                    else "range",
                 )
+
+                def _draft(**extra: Any) -> str:
+                    return generate_script(
+                        week=str(payload["week"]),
+                        article_title=str(payload.get("article_title") or ""),
+                        article_url=str(payload["article_url"]),
+                        article_content=payload["article_content"],
+                        article_sha256=str(payload.get("article_sha256") or ""),
+                        config=script_config,
+                        podcast_config=podcast_config,
+                        script_directions=script_directions,
+                        historical_context=historical_context,
+                        breaking_news=payload.get("breaking_news") or None,
+                        generated_at=current,
+                        **extra,
+                    )
+
+                construct_done = False
+                if gate_mode == MODE_CONSTRUCT:
+                    # The deterministic gate decides; the LLM audit is advisory only.
+                    llm_script = _draft()
+
+                    def _repair(script: str, failing: dict[int, str], findings: str) -> str | None:
+                        return repair_turns_in_script(
+                            script,
+                            failing_turns=failing,
+                            findings=findings,
+                            week=str(payload["week"]),
+                            article_title=str(payload.get("article_title") or ""),
+                            article_content=payload["article_content"],
+                            config=script_config,
+                            podcast_config=podcast_config,
+                            script_directions=script_directions,
+                            breaking_news=payload.get("breaking_news") or None,
+                        )
+
+                    outcome = enforce(
+                        llm_script,
+                        article_content=payload["article_content"],
+                        breaking_news=payload.get("breaking_news") or None,
+                        podcast_config=podcast_config,
+                        language=gate_language,
+                        week=str(payload["week"]),
+                        word_bounds=gate_bounds,
+                        repairer=_repair,
+                        started=grounding_started,
+                    )
+                    llm_script = outcome.script
+                    gate_claims = claims_from_result(
+                        outcome.result, str(payload["article_url"]), gate_mode
+                    )
+                    if len(gate_claims) != len(spoken_turns(llm_script, podcast_config)):
+                        raise ClaimGroundingError("ledger rows do not match spoken segments")
+                    llm_claims_json = claims_to_ledger_json(gate_claims)
+                    grounding_info.update(
+                        repair_rounds=outcome.repair_rounds,
+                        downgraded_turns=len(outcome.downgraded),
+                    )
+                    advisory = run_advisory(
+                        lambda audit_transport: extract_claims(
+                            article_content=payload["article_content"],
+                            article_url=str(payload["article_url"]),
+                            config=script_config,
+                            transport=audit_transport,
+                            script=llm_script,
+                            podcast_config=podcast_config,
+                            breaking_news=payload.get("breaking_news") or None,
+                        )
+                    )
+                    grounding_info["advisory_audit"] = {
+                        "status": advisory.status,
+                        "gating": False,
+                        **advisory.detail,
+                    }
+                    construct_done = True
+                while not construct_done:
+                    llm_script = None
+                    if previous_script is not None and repair_error is not None:
+                        rounds += 1
+                        if (
+                            repair_error.targeted_repairable
+                            and targeted_repairs < MAX_TARGETED_REPAIRS
+                        ):
+                            targeted_repairs += 1
+                            llm_script = repair_turns_in_script(
+                                previous_script,
+                                failing_turns=repair_error.repair_turns,
+                                findings=repair_error.repair_feedback(),
+                                week=str(payload["week"]),
+                                article_title=str(payload.get("article_title") or ""),
+                                article_content=payload["article_content"],
+                                config=script_config,
+                                podcast_config=podcast_config,
+                                script_directions=script_directions,
+                                breaking_news=payload.get("breaking_news") or None,
+                            )
+                            if llm_script is None:
+                                logging.warning(
+                                    "targeted turn repair rejected job_id=%s "
+                                    "targeted=%d/%d; retrying targeted",
+                                    job_id,
+                                    targeted_repairs,
+                                    MAX_TARGETED_REPAIRS,
+                                )
+                                if (
+                                    rounds >= GROUNDING_REPAIRS_UNCONDITIONAL
+                                    and time.monotonic() - grounding_started
+                                    > GROUNDING_REPAIR_DEADLINE_SECONDS
+                                ):
+                                    raise ClaimGroundingError(
+                                        f"{repair_error}; exhausted {rounds} grounding repair"
+                                    ) from None
+                                continue
+                        if llm_script is None:
+                            if (
+                                full_repairs >= MAX_GROUNDING_REPAIRS
+                                or time.monotonic() - grounding_started
+                                >= FULL_REGENERATION_START_DEADLINE_SECONDS
+                            ):
+                                raise ClaimGroundingError(
+                                    f"{repair_error}; exhausted {rounds - 1} grounding repair"
+                                ) from None
+                            full_repairs += 1
+                            # A fresh full draft re-opens the targeted budget so later
+                            # audit failures return to cheap turn repair (deadline-bound).
+                            targeted_repairs = 0
+                    if llm_script is None:
+                        repair_args = (
+                            {"previous_script": previous_script, "repair_feedback": repair_feedback}
+                            if previous_script is not None
+                            else {}
+                        )
+                        llm_script = _draft(**repair_args)
+                    try:
+                        claims = extract_claims(
+                            article_content=payload["article_content"],
+                            article_url=str(payload["article_url"]),
+                            config=script_config,
+                            script=llm_script,
+                            podcast_config=podcast_config,
+                            breaking_news=payload.get("breaking_news") or None,
+                        )
+                        if not claims:
+                            raise ClaimGroundingError(
+                                "canonical script grounding returned no claims"
+                            )
+                        if gate_mode == MODE_BOTH:
+                            # Both gates must pass; gate failures reuse the targeted repair loop.
+                            gate = check_script(
+                                llm_script,
+                                article_content=payload["article_content"],
+                                breaking_news=payload.get("breaking_news") or None,
+                                podcast_config=podcast_config,
+                                language=gate_language,
+                                week=str(payload["week"]),
+                                word_bounds=gate_bounds,
+                            )
+                            if not gate.ok:
+                                raise to_grounding_error(gate)
+                            claims = apply_gate_provenance(
+                                claims, gate, str(payload["article_url"]), gate_mode
+                            )
+                        llm_claims_json = claims_to_ledger_json(claims)
+                        break
+                    except ClaimGroundingError as error:
+                        repairs = rounds
+                        logging.warning(
+                            "claim grounding failed job_id=%s repairs=%d "
+                            "(targeted=%d full=%d) error=%s",
+                            job_id,
+                            repairs,
+                            targeted_repairs,
+                            full_repairs,
+                            str(error)[:500],
+                        )
+                        out_of_time = (
+                            repairs >= GROUNDING_REPAIRS_UNCONDITIONAL
+                            and time.monotonic() - grounding_started
+                            > GROUNDING_REPAIR_DEADLINE_SECONDS
+                        )
+                        # The next repair is targeted only when this error allows it
+                        # and the targeted budget remains; otherwise it is a full one.
+                        next_targeted = (
+                            error.targeted_repairable and targeted_repairs < MAX_TARGETED_REPAIRS
+                        )
+                        exhausted = not next_targeted and full_repairs >= MAX_GROUNDING_REPAIRS
+                        if exhausted or out_of_time:
+                            raise ClaimGroundingError(
+                                f"{error}; exhausted {repairs} grounding repair"
+                            ) from None
+                        previous_script = llm_script
+                        repair_feedback = error.repair_feedback()
+                        repair_error = error
                 llm_generation_engine = "llm-script-gen"
                 sections = parse_script_sections(llm_script, podcast_config)
                 if sections:
@@ -338,34 +649,96 @@ def run_generation_job(
                         + "\n"
                     )
                 logging.info("podcaster job using LLM-generated script job_id=%s", job_id)
-            except Exception:
+            except FilterSafetyError as error:
+                logging.warning(
+                    "chat completion filtering failed job_id=%s request_id=%s "
+                    "rejection=%s; terminal",
+                    job_id,
+                    error.request_id,
+                    error.reason,
+                )
+                failure_marker = manifest_bytes(
+                    {
+                        "job_id": job_id,
+                        "status": "failed",
+                        "reason": "filter_safety",
+                        "rejection": error.reason,
+                        "request_id": error.request_id,
+                    }
+                )
+                # First writer wins so concurrent failures never overwrite the marker.
+                storage.update_bytes(
+                    f"jobs/{job_id}/filter-failure.json",
+                    "application/json; charset=utf-8",
+                    lambda existing: existing if existing is not None else failure_marker,
+                )
+                if not payload.get("dry_run"):
+                    _release_failed_reservation(
+                        storage, job_id, monthly_path, month, preserve_replay=True
+                    )
+                raise ScriptGenerationFailed(
+                    "chat completion filtering failed; no artifact accepted",
+                    quality_reason="filter_safety",
+                ) from None
+            except ProviderRetriableError as error:
+                if not payload.get("dry_run"):
+                    logging.warning(
+                        "chat provider throttled job_id=%s retry_after=%d; retriable",
+                        job_id,
+                        error.retry_after_seconds,
+                    )
+                    released = _release_failed_reservation(storage, job_id, monthly_path, month)
+                    # Advertise a retry only when the replay reservation is really gone;
+                    # otherwise the identical retry would hit a 409 replay collision.
+                    raise ScriptGenerationFailed(
+                        "chat provider temporarily unavailable; retry later"
+                        if released
+                        else "LLM script generation failed",
+                        retry_after_seconds=error.retry_after_seconds if released else None,
+                    ) from None
+                warnings.append("LLM script generation failed; using placeholder script")
+                llm_script = None
+            except Exception as error:
+                if not payload.get("dry_run"):
+                    logging.exception(
+                        "LLM script generation failed job_id=%s; failing closed", job_id
+                    )
+                    released = _release_failed_reservation(storage, job_id, monthly_path, month)
+                    quality_reason = None
+                    if released:
+                        if isinstance(error, SectionValidationError):
+                            quality_reason = SECTION_VALIDATION_DIAGNOSTIC
+                        elif isinstance(error, (ScriptQualityError, ClaimGroundingError)):
+                            quality_reason = str(error)
+                    detail = f": {quality_reason}" if quality_reason else ""
+                    raise ScriptGenerationFailed(
+                        f"LLM script generation failed{detail}",
+                        quality_reason=quality_reason,
+                        quality_rejected=quality_reason is not None,
+                    ) from None
                 logging.exception(
                     "LLM script generation failed job_id=%s; falling back to placeholder",
                     job_id,
                 )
                 warnings.append("LLM script generation failed; using placeholder script")
                 llm_script = None
-            # Extract claims from article content (#141)
-            try:
-                claims = extract_claims(
-                    article_content=payload["article_content"],
-                    article_url=str(payload["article_url"]),
-                    config=script_config,
-                )
-                if claims:
-                    llm_claims_json = claims_to_ledger_json(claims)
-                    logging.info("podcaster job extracted %d claims job_id=%s", len(claims), job_id)
-            except Exception:
-                logging.exception("claim extraction failed job_id=%s; using stub ledger", job_id)
-                warnings.append("claim extraction failed; using stub claim ledger")
         else:
             warnings.append(
                 "article_content provided but chat endpoint not configured; using "
                 "placeholder script"
             )
+    if llm_script is None and not payload.get("dry_run"):
+        _release_failed_reservation(storage, job_id, monthly_path, month)
+        raise ScriptGenerationFailed(
+            "production generation requires article content and configured LLM; "
+            "no placeholder allowed"
+        )
     if llm_script is None:
         warnings.append("audio is a deterministic placeholder pending TTS implementation")
 
+    # A concurrent identical run may have recorded a terminal filter failure while
+    # this one was generating; re-check before staging any artifact.
+    _assert_no_filter_failure(storage, job_id)
     checksums: dict[str, str] = {path: checksum(storage.get_bytes(path) or b"") for path in stored}
     cost_ledger: dict[str, Any] | None = None
     audio_validation = None
@@ -378,21 +751,9 @@ def run_generation_job(
         prior_monthly_spend_usd=prior_monthly_spend,
         cost_override=cost_override,
         config=podcast_config,
+        script=llm_script,
+        claim_ledger=llm_claims_json,
     ):
-        # Replace the deterministic script with the LLM-generated one if available.
-        if llm_script and artifact.path.endswith("/script.txt"):
-            from podcaster.generation import GeneratedArtifact
-
-            artifact = GeneratedArtifact(
-                artifact.path, llm_script.encode("utf-8"), artifact.content_type
-            )
-        # Replace the stub claim ledger with LLM-extracted claims if available.
-        if llm_claims_json and artifact.path.endswith("/claim-ledger.json"):
-            from podcaster.generation import GeneratedArtifact
-
-            artifact = GeneratedArtifact(
-                artifact.path, llm_claims_json.encode("utf-8"), artifact.content_type
-            )
         artifact_checksum = checksum(artifact.content)
         if artifact.path.endswith(".mp3"):
             audio_validation = placeholder_audio_validation(
@@ -424,7 +785,8 @@ def run_generation_job(
         audio_validation = placeholder_audio_validation(byte_length=0, sha256="")
 
     created_at = current.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    manifest_status = "dry_run" if payload.get("dry_run") else "accepted"
+    manifest_status = "dry_run" if payload.get("dry_run") else "review_pending"
+    provider_config = load_tts_config()
     manifest = {
         "schema_version": "squadscope-podcaster-job-v1",
         "job_id": job_id,
@@ -437,19 +799,29 @@ def run_generation_job(
         "cost_ledger": cost_ledger,
         "generation": {
             "engine": llm_generation_engine,
+            "grounding_mode": grounding_info["mode"],
+            "grounding": grounding_info,
             "deterministic": llm_script is None,
             "audio_mode": "placeholder",
             "tts_provider": None,
             "tts_voice": None,
+            "cost_ledger_persisted": False,
+            "resolved_podcast_config": asdict(podcast_config),
+            "provider_settings": provider_config.safe_summary(),
+            "provider_settings_sha256": provider_settings_sha256(provider_config),
             "tts_synthesis": {
-                "status": "blocked" if payload.get("dry_run") else "queued",
-                "allowed": bool(not payload.get("dry_run")),
-                "blocked_by": ["dry_run"] if payload.get("dry_run") else [],
-                "dry_run_bypass_allowed": bool(payload.get("dry_run")),
+                "status": "blocked",
+                "allowed": False,
+                "blocked_by": (
+                    ["dry_run"]
+                    if payload.get("dry_run")
+                    else ["human_review", *PROVIDER_TTS_BLOCKERS]
+                ),
+                "dry_run_bypass_allowed": False,
             },
             "audio_validation": audio_validation.to_manifest(),
             "synthesis_queue": {
-                "status": "not_requested" if payload.get("dry_run") else "pending",
+                "status": "not_requested" if payload.get("dry_run") else "staging",
                 "enqueued_at": None,
                 "detail": None,
             },
@@ -496,6 +868,10 @@ def run_generation_job(
         },
         "warnings": warnings,
     }
+    manifest["review"]["snapshot"] = {
+        "script_sha256": checksums[f"jobs/{job_id}/script.txt"],
+        "manifest_sha256": content_snapshot_sha256(manifest),
+    }
     manifest_path = f"jobs/{job_id}/manifest.json"
     manifest_artifact = storage.put_bytes(
         manifest_path, manifest_bytes(manifest), "application/json; charset=utf-8"
@@ -514,6 +890,18 @@ def run_generation_job(
             "application/json; charset=utf-8",
             finalize_monthly_budget,
         )
+
+        def finish_staging(content: bytes | None) -> bytes:
+            if content is None:
+                raise RuntimeError("staged manifest missing after cost ledger persistence")
+            latest = json.loads(content)
+            latest["generation"]["cost_ledger_persisted"] = True
+            latest["generation"]["synthesis_queue"]["status"] = "awaiting_review"
+            return manifest_bytes(latest)
+
+        storage.update_bytes(manifest_path, "application/json; charset=utf-8", finish_staging)
+        manifest["generation"]["cost_ledger_persisted"] = True
+        manifest["generation"]["synthesis_queue"]["status"] = "awaiting_review"
     logging.info(
         "podcaster job staged job_id=%s status=%s dry_run=%s artifact_count=%s",
         job_id,
@@ -521,19 +909,6 @@ def run_generation_job(
         bool(payload.get("dry_run")),
         len(stored) + 1,
     )
-
-    if not payload.get("dry_run"):
-        enqueue_state = _enqueue_synthesis(job_id, enqueue)
-        if enqueue_state["warning"]:
-            warnings.append(enqueue_state["warning"])
-        manifest["generation"]["synthesis_queue"] = {
-            "status": enqueue_state["status"],
-            "enqueued_at": enqueue_state["enqueued_at"],
-            "detail": enqueue_state["detail"],
-        }
-        if enqueue_state["warning"] and enqueue_state["warning"] not in manifest["warnings"]:
-            manifest["warnings"].append(enqueue_state["warning"])
-        _record_enqueue_state(storage, manifest_path, enqueue_state)
 
     response = _response_from_artifacts(
         job_id=job_id,
@@ -554,45 +929,6 @@ def failed_response(errors: list[str], warnings: list[str] | None = None) -> dic
             strict=True,
         )
     )
-
-
-def _enqueue_synthesis(job_id: str, enqueue: Callable[[str], bool] | None) -> dict[str, Any]:
-    """Best-effort enqueue of the synthesis message once gates have passed.
-
-    Failures (including an unconfigured queue) never break the stable async 202
-    contract: the request is already staged and the placeholder/publication block
-    remains in force until the ACA Job is provisioned.
-    """
-
-    send = enqueue or enqueue_synthesis_job
-    current = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    try:
-        enqueued = bool(send(job_id))
-        if enqueued:
-            return {
-                "status": "enqueued",
-                "enqueued_at": current,
-                "detail": None,
-                "warning": None,
-            }
-        return {
-            "status": "not_configured",
-            "enqueued_at": current,
-            "detail": "synthesis queue not configured",
-            "warning": (
-                "synthesis queue not configured; job will remain staged until synthesis is replayed"
-            ),
-        }
-    except Exception:
-        logging.exception(
-            "synthesis enqueue failed job_id=%s; continuing with staged placeholder", job_id
-        )
-        return {
-            "status": "failed",
-            "enqueued_at": current,
-            "detail": "synthesis enqueue failed",
-            "warning": "synthesis enqueue failed; job remains staged until synthesis is replayed",
-        }
 
 
 def _job_already_in_ledger(monthly_ledger: dict[str, Any], job_id: str) -> bool:
@@ -644,7 +980,7 @@ def _request_metadata(
         "replay": replay_metadata,
         "publication_identity_mode": "canonical" if canonical_identity else "legacy",
     }
-    for field in ("publish_run_id", "manifest_sha256"):
+    for field in ("publish_run_id", "manifest_sha256", "regeneration"):
         if field in payload:
             request[field] = payload[field]
     for field in (
@@ -687,9 +1023,17 @@ def _lifecycle_metadata(payload: dict[str, Any], created_at: str, status: str) -
             "reason": "request_validated",
         }
     ]
+    if not payload.get("dry_run"):
+        transitions.append(
+            {
+                "at": created_at,
+                "to": status,
+                "reason": "script_staged_awaiting_human_review",
+            }
+        )
     return {
         "status": status,
-        "revision": 1,
+        "revision": len(transitions),
         "force": bool(payload.get("force")),
         "transitions": transitions,
     }
@@ -698,7 +1042,7 @@ def _lifecycle_metadata(payload: dict[str, Any], created_at: str, status: str) -
 def _review_metadata(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "required": True,
-        "required_for_tts": False,
+        "required_for_tts": True,
         "status": "pending",
         "mechanism": "github_environment",
         "environment": "podcast-review",
@@ -717,8 +1061,8 @@ def _review_metadata(payload: dict[str, Any]) -> dict[str, Any]:
             "publishing-packet.zip",
         ],
         "gate": {
-            "status": "dry_run_bypass" if payload.get("dry_run") else "blocked",
-            "approval_required_before": "spotify_publication",
+            "status": "blocked",
+            "approval_required_before": "tts_synthesis",
             "checks": [
                 "script_accuracy",
                 "claim_verification",
@@ -765,33 +1109,3 @@ def _response_from_artifacts(
             strict=True,
         )
     )
-
-
-def _record_enqueue_state(
-    storage: StorageBackend, manifest_path: str, state: dict[str, Any]
-) -> None:
-    content = storage.get_bytes(manifest_path)
-    document = json.loads(content.decode("utf-8")) if content else {}
-    if not isinstance(document, dict):
-        document = {}
-    generation = document.setdefault("generation", {})
-    if isinstance(generation, dict):
-        generation["synthesis_queue"] = {
-            "status": state["status"],
-            "enqueued_at": state["enqueued_at"],
-            "detail": state["detail"],
-        }
-    warnings = document.get("warnings")
-    if state.get("warning") and isinstance(warnings, list) and state["warning"] not in warnings:
-        warnings.append(state["warning"])
-    lifecycle = document.setdefault("lifecycle", {})
-    if isinstance(lifecycle, dict) and isinstance(lifecycle.get("transitions"), list):
-        lifecycle["transitions"].append(
-            {
-                "at": state["enqueued_at"],
-                "to": "accepted",
-                "reason": f"synthesis_queue_{state['status']}",
-            }
-        )
-        lifecycle["revision"] = int(lifecycle.get("revision") or 1) + 1
-    storage.put_bytes(manifest_path, manifest_bytes(document), "application/json; charset=utf-8")

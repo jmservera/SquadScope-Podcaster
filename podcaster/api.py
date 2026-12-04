@@ -26,21 +26,34 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
+
+from azure.core.exceptions import AzureError
 
 from podcaster.auth_core import create_token, get_credentials, verify_token
 from podcaster.credentials import CredentialStore
 from podcaster.dispatch_receipts import DispatchReceiptError, DispatchReceiptRepository
 from podcaster.failure_reporting import report_failure
-from podcaster.jobs import ReplayCollisionError, failed_response, run_generation_job
-from podcaster.orchestration import process_review_decision
+from podcaster.jobs import (
+    SCRIPT_QUALITY_REJECTED,
+    ReplayCollisionError,
+    ScriptGenerationFailed,
+    failed_response,
+    run_generation_job,
+)
+from podcaster.orchestration import (
+    prepare_owner_authorized_video_release,
+    process_review_decision,
+)
 from podcaster.podcast_config import PodcastConfigStore
+from podcaster.publication_status import PublicationStatusError, publication_status
+from podcaster.review import ReviewBindingError
 from podcaster.spotify_mode import (
     record_review_skip_outcome,
     review_publish_fields,
     spotify_audio_publish_enabled,
 )
-from podcaster.storage import create_storage_backend
+from podcaster.storage import StorageUnavailableError, create_storage_backend
 from podcaster.validation import is_authorized, validate_payload_details
 
 logger = logging.getLogger("podcaster.api")
@@ -94,12 +107,23 @@ def _cors_headers(handler: BaseHTTPRequestHandler) -> list[tuple[str, str]]:
     ]
 
 
-def _json_response(handler: BaseHTTPRequestHandler, status: int, body: dict[str, Any]) -> None:
+def _json_response(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    body: dict[str, Any],
+    *,
+    no_store: bool = False,
+    retry_after: int | None = None,
+) -> None:
     payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
     handler.send_response(status)
+    if retry_after is not None:
+        handler.send_header("Retry-After", str(retry_after))
     for name, value in _cors_headers(handler):
         handler.send_header(name, value)
     handler.send_header("Referrer-Policy", "no-referrer")
+    if no_store:
+        handler.send_header("Cache-Control", "no-store")
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(payload)))
     handler.end_headers()
@@ -143,7 +167,32 @@ class GenerateHandler(BaseHTTPRequestHandler):
         if path == "/api/podcast-config":
             GenerateHandler._handle_podcast_config_get(self)
             return
+        if path == "/api/publication-status":
+            GenerateHandler._handle_publication_status(self)
+            return
         _json_response(self, HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    def _handle_publication_status(self) -> None:
+        if not is_authorized(dict(self.headers.items())):
+            _json_response(self, HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+            return
+        try:
+            values = parse_qs(urlparse(self.path).query, keep_blank_values=True, max_num_fields=7)
+            if any(len(value) != 1 for value in values.values()):
+                raise PublicationStatusError("invalid_query", 400)
+            response = publication_status(
+                create_storage_backend(), {key: value[0] for key, value in values.items()}
+            )
+        except PublicationStatusError as exc:
+            _json_response(self, exc.status, {"error": exc.code})
+            return
+        except (ValueError, UnicodeDecodeError):
+            _json_response(self, HTTPStatus.BAD_REQUEST, {"error": "invalid_evidence_or_query"})
+            return
+        except (OSError, AzureError, StorageUnavailableError):
+            _json_response(self, HTTPStatus.SERVICE_UNAVAILABLE, {"error": "status_unavailable"})
+            return
+        _json_response(self, HTTPStatus.OK, response, no_store=True)
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
@@ -159,7 +208,12 @@ class GenerateHandler(BaseHTTPRequestHandler):
             GenerateHandler._handle_podcast_config_save(self)
             return
 
-        if path not in {"/api/generate", "/api/review", "/api/dispatch-intents"}:
+        if path not in {
+            "/api/generate",
+            "/api/review",
+            "/api/dispatch-intents",
+            "/api/video/owner-release",
+        }:
             _json_response(self, HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
 
@@ -191,6 +245,12 @@ class GenerateHandler(BaseHTTPRequestHandler):
             _json_response(self, HTTPStatus.BAD_REQUEST, response)
             return
 
+        if path == "/api/video/owner-release":
+            if not self._is_designated_owner_jwt(headers):
+                _json_response(self, HTTPStatus.FORBIDDEN, {"error": "designated_owner_required"})
+                return
+            self._handle_owner_authorized_video_release(payload)
+            return
         if path == "/api/generate":
             GenerateHandler._handle_generate(self, payload)
             return
@@ -198,6 +258,53 @@ class GenerateHandler(BaseHTTPRequestHandler):
             GenerateHandler._handle_dispatch_intent(self, payload)
             return
         GenerateHandler._handle_review(self, payload)
+
+    @staticmethod
+    def _is_designated_owner_jwt(headers: dict[str, str]) -> bool:
+        authorization = next(
+            (value for key, value in headers.items() if key.lower() == "authorization"),
+            "",
+        )
+        credentials = get_credentials()
+        if not authorization.startswith("Bearer ") or credentials is None:
+            return False
+        try:
+            claims = verify_token(authorization[7:], credentials[2])
+        except Exception:
+            return False
+        return claims.get("sub") == "jmservera"
+
+    def _handle_owner_authorized_video_release(self, payload: dict[str, Any]) -> None:
+        job_id = str(payload.get("job_id") or "").strip()
+        if not job_id:
+            _json_response(self, HTTPStatus.BAD_REQUEST, {"error": "job_id_required"})
+            return
+        try:
+            result = prepare_owner_authorized_video_release(
+                job_id,
+                owner="jmservera",
+                storage=create_storage_backend(),
+            )
+        except ReviewBindingError:
+            _json_response(self, HTTPStatus.CONFLICT, {"error": "owner_release_binding_conflict"})
+            return
+        except ValueError:
+            _json_response(self, HTTPStatus.NOT_FOUND, {"error": "owner_release_not_found"})
+            return
+        except Exception:
+            logger.exception("owner-authorized video release preparation failed")
+            report_failure(
+                container="podcaster-api",
+                error_type="OwnerReleaseEndpointError",
+                error_message="Unhandled error in /api/video/owner-release",
+            )
+            _json_response(
+                self,
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "internal server error"},
+            )
+            return
+        _json_response(self, HTTPStatus.ACCEPTED, result)
 
     def do_PUT(self) -> None:  # noqa: N802
         credential_id = GenerateHandler._credential_id_from_path(self)
@@ -520,6 +627,34 @@ class GenerateHandler(BaseHTTPRequestHandler):
             response = failed_response(["replay output already exists"])
             _json_response(self, HTTPStatus.CONFLICT, response)
             return
+        except ScriptGenerationFailed as error:
+            if error.retry_after_seconds is not None:
+                _json_response(
+                    self,
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    failed_response(["chat provider temporarily unavailable; retry later"]),
+                    retry_after=error.retry_after_seconds,
+                )
+                return
+            report_failure(
+                container="podcaster-api",
+                error_type="ScriptGenerationFailed",
+                error_message="LLM script generation failed in /api/generate",
+            )
+            reason = "script generation failed; no episode was produced"
+            if error.quality_reason:
+                reason += f"; {error.quality_reason}"
+            if error.quality_rejected:
+                reason = f"{SCRIPT_QUALITY_REJECTED}; {reason}"
+            response = failed_response([reason])
+            _json_response(
+                self,
+                HTTPStatus.UNPROCESSABLE_ENTITY
+                if error.quality_rejected
+                else HTTPStatus.BAD_GATEWAY,
+                response,
+            )
+            return
         except Exception:
             logger.exception("unhandled error in generation job")
             report_failure(
@@ -626,11 +761,20 @@ class GenerateHandler(BaseHTTPRequestHandler):
                 notes=notes,
                 run_url=run_url,
                 publish_on_approval=publish_on_approval and not audio_publish_skipped,
+                publish_video_on_approval=publish_on_approval,
+                script_sha256=payload.get("script_sha256"),
+                manifest_sha256=payload.get("manifest_sha256"),
+                provider_authorization=payload.get("provider_authorization"),
+                review_checks_confirmed=payload.get("review_checks_confirmed") is True,
+                media_review=payload.get("media_review"),
                 storage=storage,
             )
             outcome = record_review_skip_outcome(
                 storage, job_id, outcome, reviewed_at, audio_publish_skipped
             )
+        except ReviewBindingError:
+            _json_response(self, HTTPStatus.CONFLICT, {"error": "review binding conflict"})
+            return
         except ValueError:
             logger.warning("review decision was rejected", exc_info=True)
             _json_response(self, HTTPStatus.NOT_FOUND, {"error": "review request not found"})

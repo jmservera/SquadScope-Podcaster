@@ -70,6 +70,9 @@ jobs:
       UI_IMAGE: ${{ inputs.ui_image || format('{0}/{1}:latest', vars.SYNTHESIS_IMAGE_REGISTRY, vars.UI_IMAGE_REPOSITORY || 'podcaster-ui') }}
       DEPLOY_VNET: ${{ inputs.deploy_vnet || 'false' }}
       STORAGE_PUBLIC_NETWORK_ACCESS: ${{ inputs.storage_public_network_access || 'Disabled' }}
+      RECOVERY_OPERATOR_STATE: ${{ vars.PODCASTER_VIDEO_RECOVERY_STATE }}
+      RECOVERY_EXPECTED_LIVE_STATE: ${{ vars.PODCASTER_VIDEO_RECOVERY_EXPECTED_LIVE_STATE }}
+      RECOVERY_TRANSITION_APPROVED: ${{ vars.PODCASTER_VIDEO_RECOVERY_TRANSITION_APPROVED }}
     steps:
       - name: Checkout
         # actions/checkout v6.0.3
@@ -111,6 +114,8 @@ jobs:
           require_config AZURE_TENANT_ID "variables"
           require_config AZURE_SUBSCRIPTION_ID "variables"
           require_config AZURE_RESOURCE_GROUP "variables"
+          require_config RECOVERY_OPERATOR_STATE "protected prod variables"
+          require_config RECOVERY_EXPECTED_LIVE_STATE "protected prod variables"
 
           if [ "$SYNC_SQUADSCOPE" = "true" ]; then
             require_config SQUADSCOPE_SYNC_TOKEN "secrets for sync_squadscope=true"
@@ -163,6 +168,7 @@ jobs:
 
       - name: Resolve deployment names and API key
         env:
+          CHAT_RUNTIME_DEPLOYMENT_NAME_VAR: ${{ vars.CHAT_RUNTIME_DEPLOYMENT_NAME }}
           PODCASTER_API_KEY_SECRET: ${{ secrets.PODCASTER_API_KEY }}
           SPOTIFY_PUBLISH_ENABLED_VAR: ${{ vars.SPOTIFY_PUBLISH_ENABLED }}
           SPOTIFY_SHOW_ID_SECRET: ${{ secrets.SPOTIFY_SHOW_ID }}
@@ -233,6 +239,7 @@ jobs:
             echo "SP_KEY=${SP_KEY_SECRET:-}"
             echo "PODCAST_AUTO_PUBLISH=${PODCAST_AUTO_PUBLISH_VAR:-false}"
             echo "SPOTIFY_ALLOW_LIVE_PUBLISH=${SPOTIFY_ALLOW_LIVE_PUBLISH_VAR:-false}"
+            echo "CHAT_RUNTIME_DEPLOYMENT_NAME=${CHAT_RUNTIME_DEPLOYMENT_NAME_VAR:-chat-gpt4o-w44-20261101}"
             echo "SPOTIFY_VIDEO_ALLOW_LIVE_PUBLISH=${SPOTIFY_VIDEO_ALLOW_LIVE_PUBLISH_VAR:-false}"
             echo "SPOTIFY_VIDEO_PUBLISH_MODE=${SPOTIFY_VIDEO_PUBLISH_MODE_VAR:-draft}"
             echo "VIDEO_YOUTUBE_ENABLED=${VIDEO_YOUTUBE_ENABLED_VAR:-false}"
@@ -264,6 +271,16 @@ jobs:
       - name: Resolve image tags to SHA-pinned references
         run: |
           set -euo pipefail
+          # Only single-line image references may cross the GITHUB_ENV boundary.
+          validate_image_ref() {
+            if [[ ! "$1" =~ ^[A-Za-z0-9._:/@-]+$ ]]; then
+              echo "::error::Image reference contains invalid characters."
+              exit 1
+            fi
+          }
+          validate_image_ref "$SYNTHESIS_IMAGE"
+          validate_image_ref "$API_IMAGE"
+          validate_image_ref "$UI_IMAGE"
           # ACA does not re-pull :latest when the image ref is unchanged between
           # revisions, leading to stale containers (#166). Resolve :latest to the
           # most recent commit-SHA tag so each deploy gets a unique image reference.
@@ -294,6 +311,9 @@ jobs:
           resolved_synth=$(resolve_latest "$SYNTHESIS_IMAGE")
           resolved_api=$(resolve_latest "$API_IMAGE")
           resolved_ui=$(resolve_latest "$UI_IMAGE")
+          validate_image_ref "$resolved_synth"
+          validate_image_ref "$resolved_api"
+          validate_image_ref "$resolved_ui"
 
           echo "SYNTHESIS_IMAGE=$resolved_synth" >> "$GITHUB_ENV"
           echo "API_IMAGE=$resolved_api" >> "$GITHUB_ENV"
@@ -310,6 +330,19 @@ jobs:
               --location "$AZURE_LOCATION" \
               --output none
           fi
+
+      - name: Refuse recovery drift and unsafe network replay
+        run: |
+          set -euo pipefail
+          python3 infra/recovery_deploy_guard.py \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --expected "$RECOVERY_EXPECTED_LIVE_STATE" \
+            --desired "$RECOVERY_OPERATOR_STATE" \
+            --transition-approved "${RECOVERY_TRANSITION_APPROVED:-false}" \
+            --synthesis-image "$SYNTHESIS_IMAGE" \
+            --api-image "$API_IMAGE" \
+            --ui-image "$UI_IMAGE" \
+            --deploy-vnet "$DEPLOY_VNET"
 
       - name: Deploy infrastructure
         id: deploy_bicep
@@ -361,6 +394,25 @@ jobs:
           if [ "$DEPLOY_VNET" = "true" ] && [ "$STORAGE_PUBLIC_NETWORK_ACCESS" = "Enabled" ]; then
             echo "ERROR: storagePublicNetworkAccess=Enabled is incompatible with deployVnet=true — Storage must be private when VNet is deployed (#675)"; exit 1
           fi
+          # ARM replaces inline subnet properties. Preserve an externally managed
+          # NSG instead of silently detaching it during an application release.
+          aca_subnet_nsg_id=''
+          pe_subnet_nsg_id=''
+          if [ "$DEPLOY_VNET" = "true" ]; then
+            existing_base=$(az deployment group list --resource-group "$AZURE_RESOURCE_GROUP" \
+              --query "[?name == 'main'].properties.parameters.baseName.value | [0]" -o tsv)
+            if [ -n "$existing_base" ]; then
+              aca_subnet_nsg_id=$(az network vnet subnet show \
+                --resource-group "$AZURE_RESOURCE_GROUP" --vnet-name "${existing_base}-vnet" \
+                --name snet-aca --query networkSecurityGroup.id -o tsv)
+              pe_subnet_nsg_id=$(az network vnet subnet show \
+                --resource-group "$AZURE_RESOURCE_GROUP" --vnet-name "${existing_base}-vnet" \
+                --name snet-private-endpoints --query networkSecurityGroup.id -o tsv)
+            elif [ "$(az network vnet list --resource-group "$AZURE_RESOURCE_GROUP" --query 'length(@)' -o tsv)" != "0" ]; then
+              echo "::error::Existing network without deployment identity; refusing to guess its NSG binding."
+              exit 1
+            fi
+          fi
           az deployment group create \
             --resource-group "$AZURE_RESOURCE_GROUP" \
             --name main \
@@ -369,6 +421,7 @@ jobs:
             --parameters deploymentPrincipalObjectId="$deployment_principal_object_id" \
             --parameters podcasterApiKey="$PODCASTER_API_KEY" \
             --parameters deployApiApp=true \
+            --parameters recoveryOperatorState="$RECOVERY_OPERATOR_STATE" \
             --parameters synthesisImage="${SYNTHESIS_IMAGE}" \
             --parameters apiImage="${API_IMAGE}" \
             --parameters spotifyPublishEnabled="${SPOTIFY_PUBLISH_ENABLED:-false}" \
@@ -378,6 +431,7 @@ jobs:
             --parameters spotifySessionCookieKey="${SP_KEY:-}" \
             --parameters podcastAutoPublish="${PODCAST_AUTO_PUBLISH:-false}" \
             --parameters spotifyAllowLivePublish="${SPOTIFY_ALLOW_LIVE_PUBLISH:-false}" \
+            --parameters chatRuntimeDeploymentName="${CHAT_RUNTIME_DEPLOYMENT_NAME}" \
             --parameters spotifyVideoAllowLivePublish="${SPOTIFY_VIDEO_ALLOW_LIVE_PUBLISH:-false}" \
             --parameters spotifyVideoPublishMode="${SPOTIFY_VIDEO_PUBLISH_MODE:-draft}" \
             --parameters videoYoutubeEnabled="${VIDEO_YOUTUBE_ENABLED:-false}" \
@@ -389,6 +443,8 @@ jobs:
             --parameters videoYoutubeClientSecret="${VIDEO_YOUTUBE_CLIENT_SECRET:-}" \
             --parameters videoYoutubeRefreshToken="${VIDEO_YOUTUBE_REFRESH_TOKEN:-}" \
             --parameters deployVnet="${DEPLOY_VNET}" \
+            --parameters acaSubnetNetworkSecurityGroupId="$aca_subnet_nsg_id" \
+            --parameters peSubnetNetworkSecurityGroupId="$pe_subnet_nsg_id" \
             --parameters storagePublicNetworkAccess="${STORAGE_PUBLIC_NETWORK_ACCESS}" \
             --parameters deployUiApp=true \
             --parameters uiImage="${UI_IMAGE}" \
@@ -400,6 +456,19 @@ jobs:
             --output none
           echo "### ACA-only Podcaster infrastructure deployed" >> "$GITHUB_STEP_SUMMARY"
           echo "Region: $AZURE_LOCATION" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify API recovery metadata after deployment
+        run: |
+          set -euo pipefail
+          python3 infra/recovery_deploy_guard.py \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --expected "$RECOVERY_OPERATOR_STATE" \
+            --desired "$RECOVERY_OPERATOR_STATE" \
+            --transition-approved false \
+            --synthesis-image "$SYNTHESIS_IMAGE" \
+            --api-image "$API_IMAGE" \
+            --ui-image "$UI_IMAGE" \
+            --deploy-vnet "$DEPLOY_VNET"
 
       - name: Get app FQDNs
         id: get_fqdn

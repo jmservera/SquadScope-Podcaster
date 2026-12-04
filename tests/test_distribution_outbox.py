@@ -12,9 +12,11 @@ from podcaster.distribution_outbox import (
     ACTIONABLE_RESULTS,
     ARTIFACT_METADATA_PREFIX,
     OUTBOX_SCHEMA_VERSION,
+    PROVIDER_RESULTS,
     DistributionOutboxError,
     DistributionOutboxRepository,
     LeaseBudgetError,
+    MutationIntentExpiredError,
     OutboxConflictError,
     StaleClaimError,
     UnsafeOutboxValueError,
@@ -90,6 +92,64 @@ def test_schema_round_trip_is_versioned_correlated_and_sanitized(setup):
     serialized = json.dumps(document)
     for secret_key in ("authorization", "cookie", "signed_url", "body"):
         assert secret_key not in serialized.lower()
+
+
+def test_read_normalizes_missing_older_truth_fields_without_persisting(setup):
+    storage, repository, _clock, document, _created = setup
+    for field in (
+        "publication_digest",
+        "canonical_artifact",
+        "attempts",
+        "recovery_authz",
+        "recovery_authz_set",
+        "weekly_aggregation",
+        "enqueue",
+    ):
+        document.pop(field)
+    path = outbox_path(document["outbox_id"])
+    raw = json.dumps(document).encode()
+    storage.put_bytes(path, raw, "application/json")
+    normalized = repository.read(document["outbox_id"])
+    assert normalized["canonical_artifact"]["sha256"] == document["artifact"]["sha256"]
+    assert normalized["attempts"][0]["authz_source"] == "initial_enqueue"
+    assert normalized["weekly_aggregation"]["evaluated_attempt_ids"] == [
+        normalized["attempts"][0]["attempt_id"]
+    ]
+    assert normalized["weekly_aggregation"]["state"] == "pending"
+    assert normalized["recovery_authz"] == []
+    assert normalized["recovery_authz_set"]["authz_count"] == 0
+    assert normalized["enqueue"] == {}
+    assert storage.get_bytes(path) == raw
+    claim = repository.claim(
+        document["outbox_id"], owner="worker", execution_id="one", lease_seconds=300
+    )
+    assert claim.attempt_id
+
+
+@pytest.mark.parametrize("provider", ["youtube", "spotify"])
+@pytest.mark.parametrize("result", sorted(PROVIDER_RESULTS))
+def test_persisted_provider_result_enum_round_trip(setup, provider, result):
+    storage, repository, _clock, document, _created = setup
+    document["providers"][provider]["result"] = result
+    path = outbox_path(document["outbox_id"])
+    raw = json.dumps(document).encode()
+    storage.put_bytes(path, raw, "application/json")
+    loaded = repository.read(document["outbox_id"])
+    assert loaded["providers"][provider]["result"] == result
+    assert loaded["attempts"] == document["attempts"]
+    assert storage.get_bytes(path) == raw
+
+
+@pytest.mark.parametrize("provider", ["youtube", "spotify"])
+def test_missing_persisted_provider_result_is_not_defaulted(setup, provider):
+    storage, repository, _clock, document, _created = setup
+    del document["providers"][provider]["result"]
+    path = outbox_path(document["outbox_id"])
+    raw = json.dumps(document).encode()
+    storage.put_bytes(path, raw, "application/json")
+    with pytest.raises(DistributionOutboxError, match="provider result is invalid"):
+        repository.read(document["outbox_id"])
+    assert storage.get_bytes(path) == raw
 
 
 def test_human_approval_is_durable_and_bound_to_publication_identity(
@@ -280,6 +340,66 @@ def test_lease_margin_is_required_before_intent_consumption(setup):
     )
 
 
+def test_expired_mutation_deadline_prevents_intent_creation_and_consumption(setup):
+    _storage, repository, clock, document, _created = setup
+    claim = repository.claim(
+        document["outbox_id"], owner="worker", execution_id="exec-1", lease_seconds=300
+    )
+    with pytest.raises(MutationIntentExpiredError):
+        repository.persist_intent(
+            claim,
+            provider="youtube",
+            operation="upload",
+            not_after=clock.value,
+        )
+    assert repository.read(document["outbox_id"])["providers"]["youtube"]["intent"] is None
+
+    deadline = clock.value + timedelta(seconds=60)
+    repository.persist_intent(
+        claim,
+        provider="youtube",
+        operation="upload",
+        not_after=deadline,
+    )
+    clock.advance(30)
+    with pytest.raises(MutationIntentExpiredError):
+        repository.consume_intent(
+            claim,
+            provider="youtube",
+            provider_timeout_seconds=30,
+            receipt_margin_seconds=10,
+            not_after=deadline,
+        )
+    intent = repository.read(document["outbox_id"])["providers"]["youtube"]["intent"]
+    assert intent["consumed_at"] is None
+
+
+def test_mutation_deadline_reserves_provider_timeout_and_receipt_budget(setup):
+    _storage, repository, clock, document, _created = setup
+    claim = repository.claim(
+        document["outbox_id"], owner="worker", execution_id="exec-1", lease_seconds=600
+    )
+    deadline = clock.value + timedelta(seconds=330)
+    repository.persist_intent(
+        claim,
+        provider="youtube",
+        operation="upload",
+        not_after=deadline,
+    )
+
+    with pytest.raises(MutationIntentExpiredError):
+        repository.consume_intent(
+            claim,
+            provider="youtube",
+            provider_timeout_seconds=300,
+            receipt_margin_seconds=30,
+            not_after=deadline,
+        )
+
+    intent = repository.read(document["outbox_id"])["providers"]["youtube"]["intent"]
+    assert intent["consumed_at"] is None
+
+
 def test_crash_after_mutation_before_receipt_preserves_consumed_intent(setup):
     _storage, repository, clock, document, _created = setup
     claim = repository.claim(
@@ -308,13 +428,24 @@ def test_crash_after_mutation_before_receipt_preserves_consumed_intent(setup):
     assert state["aggregate"]["result"] == "publication_unknown"
 
 
-def test_receipt_and_external_readback_are_required_for_public_success(setup):
+@pytest.fixture(params=["initial", "recovery"])
+def mutating_publication(setup, request):
     _storage, repository, _clock, document, _created = setup
+    if request.param == "recovery":
+        predecessor = _failed_attempt(
+            repository, document["outbox_id"], owner="predecessor", execution_id="failed"
+        )
+        _authorize_recovery(repository, document["outbox_id"], predecessor, suffix="id")
     claim = repository.claim(
         document["outbox_id"], owner="worker", execution_id="exec-1", lease_seconds=300
     )
     for provider, operation in (("youtube", "upload"), ("spotify", "create")):
-        repository.persist_intent(claim, provider=provider, operation=operation)
+        repository.persist_intent(
+            claim,
+            provider=provider,
+            operation=operation,
+            expected_provider_item_id=f"{provider}-id",
+        )
         repository.consume_intent(
             claim,
             provider=provider,
@@ -337,10 +468,97 @@ def test_receipt_and_external_readback_are_required_for_public_success(setup):
             native_state="public",
             proof=exact_verification_proof(document, provider_item_id=f"{provider}-id"),
         )
+    assert aggregate_exit_code([repository.read(document["outbox_id"])]) == 0
+    return repository, claim
+
+
+def test_receipt_and_external_readback_are_required_for_public_success(mutating_publication):
+    repository, claim = mutating_publication
     state = repository.release(claim)
     assert state["state"] == "completed_public"
     assert state["aggregate"]["externally_verified_public"] is True
     assert aggregate_exit_code([state]) == 0
+
+
+@pytest.mark.parametrize("provider", ["youtube", "spotify"])
+@pytest.mark.parametrize("released", [False, True])
+@pytest.mark.parametrize("fault", ["owner", "fence", "operation", "intent", "attempt", "claim"])
+def test_mutation_pair_requires_originating_authorization(
+    mutating_publication, provider, released, fault
+):
+    repository, claim = mutating_publication
+    if released:
+        repository.release(claim)
+    document = repository.read(claim.outbox_id)
+    leg = document["providers"][provider]
+    intent, receipt = leg["intent"], leg["receipts"][0]
+    if fault == "owner":
+        intent["consumed_owner"] = receipt["consumed_owner"] = "never-claimed"
+    elif fault == "fence":
+        intent["consumed_fence"] = receipt["fencing_token"] = 999999
+    elif fault == "operation":
+        for record in (intent, receipt):
+            record.update(operation="public_promotion", operation_type="publish")
+    elif fault == "intent":
+        intent["intent_id"] = receipt["intent_id"] = "never-consumed"
+    elif fault == "attempt":
+        other_attempt = document["attempts"][0]["attempt_id"]
+        if other_attempt == claim.attempt_id:
+            other_attempt = "another-attempt"
+        intent["consumed_attempt_id"] = receipt["attempt_id"] = other_attempt
+    else:
+        event = next(
+            event for event in document["attempts"][-1]["events"] if event["state"] == "claimed"
+        )
+        event["state"] = event["event_type"] = "reconciling"
+    assert aggregate_exit_code([document]) == 1
+
+
+def test_live_mutation_evidence_survives_later_different_claim(mutating_publication):
+    repository, original = mutating_publication
+    terminal = repository.release(original)
+    snapshot = copy.deepcopy(terminal["attempts"][-1]["provider_evidence"])
+    later = repository.claim(
+        original.outbox_id, owner="later-reader", execution_id="readback", lease_seconds=300
+    )
+    assert later.read_only and later.fencing_token > original.fencing_token
+    for provider, leg in terminal["providers"].items():
+        repository.record_verification(
+            later,
+            provider=provider,
+            result="externally_verified_public",
+            source="provider_readback",
+            provider_item_id=leg["verification"]["provider_item_id"],
+            native_state="public",
+            proof=exact_verification_proof(
+                terminal, provider_item_id=leg["verification"]["provider_item_id"]
+            ),
+        )
+    document = repository.release(later)
+    assert aggregate_exit_code([document]) == 0
+    assert document["attempts"][-1]["provider_evidence"] == snapshot
+    assert all(
+        receipt["fencing_token"] == original.fencing_token
+        for leg in document["providers"].values()
+        for receipt in leg["receipts"]
+    )
+    for intent_field, receipt_field, value in (
+        ("consumed_owner", "consumed_owner", later.owner),
+        ("consumed_fence", "fencing_token", later.fencing_token),
+    ):
+        invalid = copy.deepcopy(document)
+        attempt = invalid["attempts"][-1]
+        for provider, leg in invalid["providers"].items():
+            leg["intent"][intent_field] = value
+            leg["receipts"][0][receipt_field] = value
+            attempt["provider_evidence"][provider]["intent"][intent_field] = value
+            attempt["provider_evidence"][provider]["receipts"][0][receipt_field] = value
+        for event in attempt["events"]:
+            if "intent" in event:
+                event["intent"][intent_field] = value
+            if "receipt" in event:
+                event["receipt"][receipt_field] = value
+        assert aggregate_exit_code([invalid]) == 1
 
 
 @pytest.mark.parametrize("result", sorted(ACTIONABLE_RESULTS))
@@ -374,6 +592,38 @@ def test_reconciliation_token_is_deduplicated_due_and_consumed_once(setup):
     repository.consume_schedule_token(claim, provider="youtube", token=token)
     with pytest.raises(StaleClaimError):
         repository.consume_schedule_token(claim, provider="youtube", token=token)
+
+
+@pytest.mark.parametrize("exhausted", ["budget", "horizon"])
+def test_exhausted_reconciliation_persists_handoff_and_clears_existing_token(setup, exhausted):
+    _storage, repository, clock, document, _created = setup
+    claim = repository.claim(
+        document["outbox_id"], owner="worker", execution_id="exec-1", lease_seconds=300
+    )
+    budget = document["providers"]["youtube"]["verification_budget"]
+    for _ in range(budget if exhausted == "budget" else 1):
+        repository.record_verification(
+            claim,
+            provider="youtube",
+            result="pending_provider",
+            source="provider_readback",
+            provider_item_id="pending-video",
+            native_state="private",
+        )
+    due = clock() + timedelta(days=2) if exhausted == "horizon" else clock()
+    assert repository.schedule_reconciliation(claim, provider="youtube", due_at=due) is None
+    state = repository.release(claim)
+    leg = state["providers"]["youtube"]
+    assert leg["result"] == leg["verification"]["result"] == "manual_handoff_required"
+    assert leg["verification"]["exhaustion_reason"] == (
+        f"provider verification {exhausted} is exhausted"
+    )
+    assert leg["verification"]["provider_item_id"] == "pending-video"
+    assert leg["verification_attempt"] == (budget if exhausted == "budget" else 1)
+    assert leg["next_reconcile_at"] is None
+    assert leg["active_schedule_token"] is None
+    assert leg["active_schedule_source"] is None
+    assert all(provider != "youtube" for _, provider, _ in repository.due_reconciliations())
 
 
 def test_lost_notification_is_repaired_idempotently(setup):
@@ -2426,8 +2676,8 @@ def test_weekly_attempt_precedence_is_deterministic():
     )
 
 
-def test_four_cycle_acceptance_requires_complete_authoritative_envelopes():
-    green = [_authoritative_cycle(f"2026-W{week}") for week in range(35, 39)]
+def test_four_cycle_acceptance_requires_complete_authoritative_envelopes(setup):
+    green = [_authoritative_cycle(f"2026-W{week}", setup) for week in range(35, 39)]
     assert four_cycle_acceptance(green) is True
     green[2]["providers"]["youtube"]["verification"]["proof"]["green"] = False
     assert four_cycle_acceptance(green) is False
@@ -2438,11 +2688,11 @@ def test_four_cycle_acceptance_requires_complete_authoritative_envelopes():
         )
         is False
     )
-    tampered = [_authoritative_cycle(f"2026-W{week}") for week in range(35, 39)]
+    tampered = [_authoritative_cycle(f"2026-W{week}", setup) for week in range(35, 39)]
     tampered[2]["publication_identity"]["accepted_job_id"] = "tampered-job"
     assert four_cycle_acceptance(tampered) is False
     recovered_without_authorization = [
-        _authoritative_cycle(f"2026-W{week}") for week in range(35, 39)
+        _authoritative_cycle(f"2026-W{week}", setup) for week in range(35, 39)
     ]
     recovered_without_authorization[2]["weekly_aggregation"]["state"] = (
         "published_verified_recovered"
@@ -2468,8 +2718,8 @@ def test_four_cycle_acceptance_requires_complete_authoritative_envelopes():
         ].__setitem__("duplicate_ambiguity_resolved", False),
     ],
 )
-def test_four_cycle_acceptance_rejects_identity_tampering(mutate):
-    cycles = [_authoritative_cycle(f"2026-W{week}") for week in range(35, 39)]
+def test_four_cycle_acceptance_rejects_identity_tampering(setup, mutate):
+    cycles = [_authoritative_cycle(f"2026-W{week}", setup) for week in range(35, 39)]
     mutate(cycles[1])
     assert four_cycle_acceptance(cycles) is False
 
@@ -2730,80 +2980,49 @@ def test_cleanup_fails_closed_while_legacy_reference_scan_is_incomplete(tmp_path
     assert storage.blob_exists(artifact.path)
 
 
-def _authoritative_cycle(week):
-    attempt_id = f"attempt-{week}"
-    provider_ids = ["youtube-id", "spotify-id"]
-    identity = {
-        "week": week,
-        "accepted_job_id": f"job-{week}",
-        "publish_run_id": f"run-{week}",
-        "article_sha256": "b" * 64,
-        "manifest_sha256": "c" * 64,
-    }
-    artifact = {"sha256": "a" * 64, "media_kind": "video"}
-    publication_digest = hashlib.sha256(
-        "|".join(
-            (
-                identity["accepted_job_id"],
-                identity["week"],
-                identity["publish_run_id"],
-                identity["article_sha256"],
-                identity["manifest_sha256"],
-                artifact["sha256"],
-                artifact["media_kind"],
-            )
-        ).encode()
-    ).hexdigest()
-    document = {
-        "outbox_id": f"outbox-{week}",
-        "publication_identity": {
-            **identity,
-        },
-        "publication_digest": publication_digest,
-        "artifact": artifact,
-        "canonical_artifact": {
-            "artifact_id": "a" * 64,
-            "selected": True,
-            "selection_version": "v1",
-        },
-        "attempts": [{"attempt_id": attempt_id, "terminal_outcome": "published_verified"}],
-        "recovery_authz": [],
-        "providers": {
-            provider: {
-                "result": "externally_verified_public",
-                "intent": {"expected_provider_item_id": provider_id},
-                "verification": {
-                    "provider_item_id": provider_id,
-                    "source": f"{provider}_readback",
-                    "native_state": "public" if provider == "youtube" else "published",
-                },
-            }
-            for provider, provider_id in zip(("youtube", "spotify"), provider_ids, strict=True)
-        },
-        "weekly_aggregation": {
-            "state": "published_verified",
-            "decision_id": f"decision-{week}",
-            "rule_version": "weekly-publication-truth-v1",
-            "evaluated_attempt_ids": [attempt_id],
-            "winning_attempt_id": attempt_id,
-            "proof_references": provider_ids,
-            "unresolved_conditions": [],
-            "worker_exit_class": "zero",
-        },
-        "aggregate": {"externally_verified_public": True},
-    }
-    for provider, provider_id in zip(("youtube", "spotify"), provider_ids, strict=True):
-        proof_evidence = exact_verification_proof(document, provider_item_id=provider_id)
-        leg = document["providers"][provider]
-        leg["verification"]["proof"] = DistributionOutboxRepository._verification_proof(
-            document,
-            leg,
-            provider_item_id=provider_id,
-            native_state=leg["verification"]["native_state"],
-            source=leg["verification"]["source"],
-            proof=proof_evidence,
+def _authoritative_cycle(week, setup):
+    _storage, repository, _clock, initial, _created = setup
+    identity = PublicationIdentity(
+        accepted_job_id=f"job-{week}",
+        week=week,
+        publish_run_id=f"run-{week}",
+        article_sha256="b" * 64,
+        manifest_sha256="c" * 64,
+    )
+    document, created = repository.enqueue(
+        identity,
+        _artifact(initial),
+        provider_objectives={"youtube": "public", "spotify": "public"},
+        enqueue_source="test",
+        enqueue_version="v1",
+    )
+    if not created:
+        return document
+    claim = repository.claim(
+        document["outbox_id"], owner="worker", execution_id=week, lease_seconds=300
+    )
+    for provider, operation in (("youtube", "upload"), ("spotify", "create")):
+        repository.persist_intent(claim, provider=provider, operation=operation)
+        repository.consume_intent(
+            claim, provider=provider, provider_timeout_seconds=30, receipt_margin_seconds=10
         )
-    return document
+        repository.record_receipt(
+            claim,
+            provider=provider,
+            transport_class="accepted",
+            provider_item_id=f"{provider}-id",
+            native_state="public",
+        )
+        repository.record_verification(
+            claim,
+            provider=provider,
+            result="externally_verified_public",
+            source=f"{provider}_readback",
+            provider_item_id=f"{provider}-id",
+            native_state="public",
+            proof=exact_verification_proof(document, provider_item_id=f"{provider}-id"),
+        )
+    return repository.release(claim)
 
 
 def _artifact(document):

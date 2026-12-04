@@ -1,19 +1,257 @@
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
+
+import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/deploy-azure.yml"
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
+TRANSITION_WORKFLOW = ROOT / ".github/workflows/recovery-transition.yml"
 REUSABLE_WORKFLOW = ROOT / ".github/workflows/reusable-deploy-azure.yml"
 BICEP = ROOT / "infra/main.bicep"
 ALERTS_BICEP = ROOT / "infra/modules/distribution-alerts.bicep"
 ACA_DISTRIBUTION_BICEP = ROOT / "infra/modules/aca-distribution.bicep"
 
 
+@pytest.mark.parametrize("base_length", [2, 22, 35])
+def test_distribution_default_names_fit_aca_and_preserve_parameter_consumers(base_length):
+    source = BICEP.read_text()
+    base = "p" * base_length
+    for parameter, limit, suffix in (
+        ("distributionJobName", 27, "-dist"),
+        ("distributionSchedulerJobName", 25, "-dsched"),
+    ):
+        assert f"param {parameter} string = '${{take(baseName, {limit})}}{suffix}'" in source
+        assert 2 <= len(base[:limit] + suffix) <= 32
+        assert f"output {parameter} string = " in source
+    assert "distributionJobName: distributionJobName" in source
+    assert "schedulerJobName: distributionSchedulerJobName" in source
+
+
+def test_redeployment_preserves_existing_aca_subnet_nsg_and_security_defaults():
+    source = BICEP.read_text()
+    network = (ROOT / "infra/modules/network.bicep").read_text()
+    workflow = REUSABLE_WORKFLOW.read_text()
+    assert "param acaSubnetNetworkSecurityGroupId string = ''" in source
+    assert "acaSubnetNetworkSecurityGroupId: acaSubnetNetworkSecurityGroupId" in source
+    assert "networkSecurityGroup: {\n            id: acaSubnetNetworkSecurityGroupId" in network
+    assert "empty(acaSubnetNetworkSecurityGroupId) ? {}" in network
+    assert "peSubnetNetworkSecurityGroupId: peSubnetNetworkSecurityGroupId" in source
+    assert "networkSecurityGroup: {\n            id: peSubnetNetworkSecurityGroupId" in network
+    assert 'peSubnetNetworkSecurityGroupId="$pe_subnet_nsg_id"' in workflow
+    assert "Microsoft.Network/networkSecurityGroups@" not in network  # external NSG ownership
+    assert "az network vnet subnet show" in workflow
+    assert 'acaSubnetNetworkSecurityGroupId="$aca_subnet_nsg_id"' in workflow
+    assert workflow.index("az network vnet subnet show") < workflow.index(
+        "az deployment group create"
+    )
+    openai = (ROOT / "infra/modules/openai.bicep").read_text()
+    assert openai.count("raiPolicyName: 'Microsoft.DefaultV2'") == 2
+    assert "azureADAuthenticationAsArmPolicy:" in (ROOT / "infra/modules/acr.bicep").read_text()
+
+
+@pytest.mark.parametrize("custom_policy", [False, True])
+def test_deployed_api_and_worker_have_identical_effective_review_provider_fingerprint(
+    monkeypatch, custom_policy
+) -> None:
+    from podcaster.review import provider_settings_sha256
+    from podcaster.tts import load_tts_config
+    from podcaster.tts_pool import load_tts_pool_config
+
+    main = BICEP.read_text(encoding="utf-8")
+    root_values = dict(re.findall(r"(?m)^param (\w+) string = '([^'\n]*)'$", main))
+    root_values["openAiEndpoint"] = "https://offline-review.openai.azure.com/"
+    root_values["chatRuntimeDeploymentName"] = root_values["chatDeploymentName"]
+    runtime = re.search(r"param ttsRuntimePolicy object = \{(.*?)\n\}", main, re.S)
+    assert runtime, "API and synthesis need a shared fingerprinted TTS pool policy"
+    policy = yaml.safe_load(runtime[1])
+    if custom_policy:
+        root_values.update(
+            ttsDeploymentName="operator-reviewed-tts",
+            ttsVoiceHostA="nova",
+            ttsVoiceHostB="onyx",
+        )
+        policy.update(concurrency=3, maxRetries=2, format="mp3", styleHostA="Measured")
+
+    shared = re.search(r"var ttsRuntimeEnvironment = \[(.*?)\n\]", main, re.S)
+    assert shared
+    env_pattern = r"name: '(AZURE_OPENAI_\w+|PODCASTER_TTS_\w+)'\s+value: ([^\n]+)"
+
+    def resolve(expression, values):
+        expression = expression.strip()
+        if expression.startswith("string(") and expression.endswith(")"):
+            return resolve(expression[7:-1], values)
+        if expression.startswith("'") and expression.endswith("'"):
+            return expression[1:-1]
+        if expression.startswith("ttsRuntimePolicy."):
+            return str(policy[expression.split(".")[1]])
+        return values[expression]
+
+    shared_env = {name: resolve(value, {}) for name, value in re.findall(env_pattern, shared[1])}
+    effective = []
+    for module_name in ("api", "aca"):
+        module = (ROOT / f"infra/modules/{module_name}.bicep").read_text(encoding="utf-8")
+        binding = re.search(
+            rf"module \w+ 'modules/{module_name}\.bicep'.*?\n  params: \{{(.*?)\n  \}}",
+            main,
+            re.S,
+        )
+        assert binding
+        references = dict(re.findall(r"(?m)^\s+(\w+): (\w+)$", binding[1]))
+        for field in ("ttsDeploymentName", "ttsVoiceHostA", "ttsVoiceHostB"):
+            assert references.get(field) == field
+        assert references.get("ttsRuntimeEnvironment") == "ttsRuntimeEnvironment"
+        assert re.search(
+            r"env:\s*concat\(\[.*?\], ttsRuntimeEnvironment"
+            r"(?:, youtubeReadbackEnvironment, recoveryEnvironment)?\)",
+            module,
+            re.S,
+        )
+        values = {
+            key: root_values[value] for key, value in references.items() if value in root_values
+        }
+        env = {name: resolve(value, values) for name, value in re.findall(env_pattern, module)}
+        env.update(shared_env)
+        with monkeypatch.context() as environment:
+            for name, value in env.items():
+                environment.setenv(name, value)
+            config = load_tts_config(env)
+            assert config.production_ready
+            effective.append((config, load_tts_pool_config(env), provider_settings_sha256(config)))
+    assert effective[0] == effective[1]
+    if custom_policy:
+        assert effective[0][0].tts_deployment == "operator-reviewed-tts"
+        assert effective[0][1].concurrency == 3
+        assert effective[0][1].max_retries == 2
+
+
 def _workflow_text() -> str:
     return WORKFLOW.read_text(encoding="utf-8")
+
+
+def test_manual_recovery_transition_forwards_reviewed_image_digests():
+    manual = (ROOT / ".github/workflows/deploy-azure.yml").read_text(encoding="utf-8")
+    for image in ("synthesis_image", "api_image", "ui_image"):
+        assert f"      {image}:" in manual
+        assert f"{image}: ${{{{ inputs.{image} }}}}" in manual
+    assert "deploy_vnet: ${{ inputs.deploy_vnet }}" in manual
+    assert "RECOVERY_OPERATOR_STATE" in REUSABLE_WORKFLOW.read_text(encoding="utf-8")
+
+
+def _run_gate(script: str, **values: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "-e", "-c", script],
+        env={**os.environ, **values},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("desired", "expected", "allowed"),
+    [
+        ("inactive", "inactive", True),
+        ("active", "active", False),
+        ("active", "inactive", False),
+        ("inactive", "active", False),
+        ("", "inactive", False),
+    ],
+)
+def test_legacy_release_refuses_active_or_transitioning_recovery(desired, expected, allowed):
+    workflow = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    gate = workflow["jobs"]["recovery-release-gate"]
+    assert gate["environment"] == "prod"
+    assert "recovery-release-gate" in workflow["jobs"]["infra"]["needs"]
+    script = gate["steps"][0]["run"]
+    assert (_run_gate(script, DESIRED=desired, EXPECTED=expected).returncode == 0) == allowed
+
+
+@pytest.mark.parametrize(("desired", "expected"), [("active", "inactive"), ("inactive", "active")])
+def test_protected_transition_requires_all_reviewed_digests_and_approval(desired, expected):
+    workflow = yaml.safe_load(TRANSITION_WORKFLOW.read_text(encoding="utf-8"))
+    for image in ("synthesis_image", "api_image", "ui_image"):
+        assert workflow[True]["workflow_dispatch"]["inputs"][image]["required"] is True
+    jobs = workflow["jobs"]
+    assert jobs["preflight"]["environment"] == "prod"
+    assert jobs["deploy"]["needs"] == ["preflight"]
+    assert jobs["deploy"]["with"]["deploy_vnet"] == "true"
+    assert jobs["deploy"]["with"]["storage_public_network_access"] == "Disabled"
+    for image in ("synthesis_image", "api_image", "ui_image"):
+        assert jobs["deploy"]["with"][image] == f"${{{{ inputs.{image} }}}}"
+    script = jobs["preflight"]["steps"][0]["run"]
+    values = {
+        "DESIRED": desired,
+        "EXPECTED": expected,
+        "APPROVED": "true",
+        "SYNTHESIS_IMAGE": f"registry.test/synthesis@sha256:{'a' * 64}",
+        "API_IMAGE": f"registry.test/api@sha256:{'b' * 64}",
+        "UI_IMAGE": f"registry.test/ui@sha256:{'c' * 64}",
+    }
+    assert _run_gate(script, **values).returncode == 0
+    for name in ("SYNTHESIS_IMAGE", "API_IMAGE", "UI_IMAGE"):
+        assert _run_gate(script, **{**values, name: ""}).returncode != 0
+        assert _run_gate(script, **{**values, name: "registry.test/ui:latest"}).returncode != 0
+    assert _run_gate(script, **{**values, "APPROVED": "false"}).returncode != 0
+    assert _run_gate(script, **{**values, "EXPECTED": desired}).returncode != 0
+
+
+def test_image_input_is_validated_before_github_environment_write():
+    workflow = yaml.safe_load(REUSABLE_WORKFLOW.read_text(encoding="utf-8"))
+    step = next(
+        item
+        for item in workflow["jobs"]["deploy"]["steps"]
+        if item.get("name") == "Resolve image tags to SHA-pinned references"
+    )
+    script = step["run"]
+    assert "^[A-Za-z0-9._:/@-]+$" in script
+    for image in ("SYNTHESIS_IMAGE", "API_IMAGE", "UI_IMAGE"):
+        assert script.index(f'validate_image_ref "${image}"') < script.index(
+            f'echo "{image}=$resolved_'
+        )
+    for image in ("resolved_synth", "resolved_api", "resolved_ui"):
+        assert script.index(f'validate_image_ref "${image}"') < script.index('>> "$GITHUB_ENV"')
+
+
+def test_api_youtube_status_credentials_are_optional_secret_refs_without_mutation_flags():
+    main = BICEP.read_text()
+    api = (ROOT / "infra/modules/api.bicep").read_text()
+    assert "param publicationStatusYoutubeReadbackEnabled bool = false" in main
+    assert "param publicationStatusYoutubeReadbackEnabled bool = false" in api
+    binding = re.search(r"module api 'modules/api.bicep'.*?\n  params: \{(.*?)\n  \}", main, re.S)[
+        1
+    ]
+    assert (
+        "publicationStatusYoutubeReadbackEnabled: publicationStatusYoutubeReadbackEnabled"
+        in binding
+    )
+    for parameter, name, environment in (
+        ("videoYoutubeClientId", "youtube-client-id", "VIDEO_YOUTUBE_CLIENT_ID"),
+        ("videoYoutubeClientSecret", "youtube-client-secret", "VIDEO_YOUTUBE_CLIENT_SECRET"),
+        ("videoYoutubeRefreshToken", "youtube-refresh-token", "VIDEO_YOUTUBE_REFRESH_TOKEN"),
+    ):
+        assert f"{parameter}: {parameter}" in binding
+        assert re.search(rf"@secure\(\)\s+param {parameter} string = ''", api)
+        assert f"!empty({parameter})" in api
+        assert f"{{ name: '{name}', value: {parameter} }}" in api
+        assert f"{{ name: '{environment}', secretRef: '{name}' }}" in api
+    assert "secrets: concat([" in api
+    assert "], youtubeReadbackSecrets)" in api
+    assert "], ttsRuntimeEnvironment, youtubeReadbackEnvironment, recoveryEnvironment)" in api
+    assert "var youtubeReadbackSecrets = youtubeReadbackConfigured ? [" in api
+    assert "var youtubeReadbackEnvironment = youtubeReadbackConfigured ? [" in api
+    for forbidden in (
+        "VIDEO_YOUTUBE_ENABLED",
+        "VIDEO_YOUTUBE_REQUIRED",
+        "roleAssignments",
+        "networkAcls",
+    ):
+        assert forbidden not in api
 
 
 def _release_workflow_text() -> str:
@@ -119,6 +357,36 @@ def test_distribution_worker_infra_is_wired_but_provider_mutation_defaults_off()
     assert "DISTRIBUTION_WORKER_PROVIDER_MUTATION_ENABLED" in worker
     assert "param providerMutationEnabled string = 'false'" in worker
     assert "PODCAST_AUTO_PUBLISH" not in worker
+    distribution_params = main.split("module acaDistribution '", 1)[1].split(
+        "module acaDistributionScheduler '", 1
+    )[0]
+    for parameter in (
+        "spotifySessionCookieDc",
+        "spotifySessionCookieKey",
+        "spotifyShowId",
+        "spotifyVideoAllowLivePublish",
+        "spotifyVideoPublishMode",
+        "videoYoutubeEnabled",
+        "videoYoutubeCategoryId",
+        "videoYoutubePrivacy",
+        "videoYoutubePlaylistId",
+        "videoYoutubeClientId",
+        "videoYoutubeClientSecret",
+        "videoYoutubeRefreshToken",
+    ):
+        assert f"{parameter}: {parameter}" in distribution_params
+        assert f"param {parameter} string" in worker
+    for name in (
+        "youtube-client-id",
+        "youtube-client-secret",
+        "youtube-refresh-token",
+        "spotify-sp-dc",
+        "spotify-sp-key",
+    ):
+        assert f"secretRef: '{name}'" in worker
+    assert "secrets: concat(youtubeSecrets, spotifySecrets)" in worker
+    assert "spotifyConfigured ? [" in worker
+    assert "youtubeConfigured ? [" in worker
 
     assert "triggerType: 'Schedule'" in scheduler
     assert "'podcaster.distribution_scheduler'" in scheduler
@@ -791,3 +1059,26 @@ def test_existing_aca_secrets_preserved() -> None:
     for name in ("spotify-sp-dc", "spotify-sp-key", "podcaster-api-key"):
         assert f"name: '{name}'" in aca, f"aca.bicep lost secret {name}"
         assert f"secretRef: '{name}'" in aca, f"aca.bicep no longer references {name}"
+
+
+def test_chat_runtime_deployment_binds_only_api_and_synthesis():
+    source = BICEP.read_text()
+    assert "param chatRuntimeDeploymentName string = chatDeploymentName" in source
+    modules = re.split(r"(?m)^module ", source)[1:]
+    users = {m.split()[0]: "chatDeploymentName: chatRuntimeDeploymentName" in m for m in modules}
+    assert {k for k, v in users.items() if v} == {"aca", "api"}
+    openai = next(m for m in modules if m.startswith("openAi "))
+    assert "chatDeploymentName: chatDeploymentName" in openai
+    workflow = REUSABLE_WORKFLOW.read_text()
+    assert 'chatRuntimeDeploymentName="${CHAT_RUNTIME_DEPLOYMENT_NAME}"' in workflow
+    assert "CHAT_RUNTIME_DEPLOYMENT_NAME_VAR:-chat-gpt4o-w44-20261101" in workflow
+
+
+def test_api_module_sets_grounding_mode_env() -> None:
+    api_module = (ROOT / "infra/modules/api.bicep").read_text(encoding="utf-8")
+    main = (ROOT / "infra/main.bicep").read_text(encoding="utf-8")
+
+    assert "param groundingMode string = 'construct'" in api_module
+    assert "name: 'GROUNDING_MODE'" in api_module
+    assert "param groundingMode string = 'construct'" in main
+    assert "groundingMode: groundingMode" in main

@@ -29,15 +29,42 @@ YouTube playlist insertion and public promotion require a durable human approval
 review manifest into the outbox and bound to the publication digest and manifest hash. Automated
 actors such as `system:auto-publish` are not accepted as distribution approval. An unapproved item
 may upload an unlisted/private draft, but it cannot consume playlist-insert or public-promotion
-intent.
+intent. Exact-script private media is stricter: no upload or claim is admitted
+until its separate MP4/job/destination-bound human outbox review. The production
+dispatcher only admits these reviewed-video records; enabling the mutation flag
+does not opt legacy records into a new route.
 
-Spotify video draft creation always performs strict, complete reconcile-before-create. The
-`PODCASTER_SPOTIFY_RECONCILE` escape hatch is ignored; disabling it cannot restore blind create.
+Resolved episode title, summary, branding and music credits are retained in the
+video-runner manifest and SHA-256-bound into every reviewed destination context.
+Provider reconciliation markers are appended, not substituted for that metadata.
+An identical media-review HTTP retry preserves the original review timestamp,
+audit event and verification horizon, even when the server assigns a later
+request timestamp.
+
+Pending reviewed legs retain their authorization when another leg is already
+public or requires a manual handoff; finished mutations are not replayed.
+A due reconciliation token is consumed under the live claim before readback,
+then a still-pending leg receives a fresh bounded schedule. Early duplicates do
+not consume its token or poll the provider.
+
+Full stored MP4/audio proof and local MP4 hashing run at operation boundaries,
+including the adapter's first request and its return. Each upload chunk and
+retry still checks live fencing, review/runtime bindings, the unchanged manifest
+and the verified local file's inode/size/modification version. Chunk count does
+not multiply full media downloads; a changed local file stops subsequent I/O.
+
+Reviewed outbox Spotify video draft creation always performs strict, complete
+reconcile-before-create through the actual upload adapter. Disabling
+`PODCASTER_SPOTIFY_RECONCILE` blocks outbox admission, and
+`PODCASTER_SPOTIFY_ALLOW_UNRECONCILED_CREATE` cannot permit blind create on this
+route. Both settings are bound to the reviewed runtime fingerprint. Existing
+non-outbox compatibility callers retain their explicit operator override.
 Video upload retains separate audio/video episode identities, protected historical IDs, the live
 mode/operator gates, `uploadType=default`, and fail-closed handling for incomplete pagination or
 ambiguous provider state.
 
-Spotify RSS is a separate fenced provider leg. It requires
+Spotify RSS remains a separate provider objective requiring an operator handoff
+in the reviewed-video dispatcher. The external verification contract requires
 `VIDEO_SPOTIFY_RSS_PUBLIC_MEDIA_ORIGIN`, `VIDEO_SPOTIFY_RSS_PUBLIC_FEED_URL`, and
 `VIDEO_SPOTIFY_RSS_FEED_PATH`. Both public locators must be HTTPS without credentials, query
 parameters, or fragments; the media origin must not contain a path prefix. The worker appends the
@@ -45,7 +72,8 @@ immutable content-addressed artifact path, hashes the complete externally fetche
 requires its byte count and SHA-256 to match before feed mutation. Terminal success additionally
 requires an external feed fetch containing the exact outbox GUID and immutable enclosure URL. A
 private storage marker, signed SAS URL, inaccessible origin, redirect, content mismatch, or
-unverified feed never becomes `externally_verified_public`.
+unverified feed never becomes `externally_verified_public`. This release does not
+silently enable public RSS archive/feed mutation.
 
 Attempt records are append-only and use unique attempt identities, lifecycle events, authorization
 and predecessor references, mutation intents, receipts, and terminal evidence. A weekly decision is
@@ -70,6 +98,35 @@ first mutation-capable claim; concurrent claims have one winner and all later cl
 reconciliation-only.
 
 ## Rollout and rollback
+
+### Read-only status adapter and separate legacy semantics
+
+Current exact-script jobs prepare a private MP4 and the existing outbox; separate
+artifact-bound media review authorizes distribution. Script/audio approval does not
+authorize provider upload or promotion. The status route does not change any mutation,
+queue-retry, visibility, or review policy. The obsolete direct-weekly automatic OAuth
+claim re-arm proposal is not part of this rollout.
+
+Deploy the reviewed API image before setting `PODCASTER_STATUS_ENDPOINT`
+in SquadScope's repository variables and `podcaster-real-generation` environment variables
+to the API's `/api/publication-status` URL. See the
+[terminal status contract](../integration-contract.md#read-only-terminal-status) for
+authentication, exact query identity, YouTube secret-read configuration, and receipt freshness.
+Smoke-test with an **existing** accepted identity/job/correlation only. Do not submit it
+again, mint a receipt, or repeat an upload to make the smoke green. A missing or stale receipt
+must remain explicit and be investigated.
+
+`provider.semantics=canonical_public_outbox` uses identity-bound durable outbox receipts,
+terminal verification and weekly proof aggregation. It exposes attempt outcomes separately
+from weekly truth and never invokes the worker/reconciler to read status.
+`legacy_delivery` applies only to older jobs without exact-script review or outbox references:
+processed unlisted YouTube plus published Spotify VIDEO is its explicit delivery objective,
+not canonical public weekly truth. Missing canonical evidence never falls back to legacy.
+Optional API YouTube OAuth secret-reference wiring is required only for legacy live readback;
+see the integration contract for its default-off deployment parameter.
+
+Rollback removes the new caller endpoint configuration and restores the previous images;
+it must not delete provider receipts/claims or relax either review or visibility gates.
 
 `DISTRIBUTION_OUTBOX_ENABLED` is disabled by default. Enable it only after the dedicated
 distribution queue and worker use the same release image and the alert queries below are active.

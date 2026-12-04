@@ -85,17 +85,85 @@ param chatModelVersion string = '2024-07-18'
 @description('Deployment (alias) name for the chat model.')
 param chatDeploymentName string = 'chat'
 
+@description('Existing chat deployment the API and synthesis job call at runtime. Defaults to chatDeploymentName; this template never creates or changes it, so it must already exist on the account. Video job keeps chatDeploymentName.')
+param chatRuntimeDeploymentName string = chatDeploymentName
+
+@description('Grounding gate mode for the API (GROUNDING_MODE env var). Matches podcaster.grounding_gate: audit, both, or construct.')
+@allowed([
+  'audit'
+  'both'
+  'construct'
+])
+param groundingMode string = 'construct'
+
 @description('SKU tier for the chat model deployment.')
 param chatModelSkuName string = 'GlobalStandard'
 
 @description('Provisioned capacity for the chat model deployment.')
-param chatModelCapacity int = 10
+param chatModelCapacity int = 50
 
 @description('TTS voice for host A of the Claracle conversation.')
 param ttsVoiceHostA string = 'fable'
 
 @description('TTS voice for host B of the Claracle conversation.')
 param ttsVoiceHostB string = 'alloy'
+
+@description('Shared TTS format, style, API version and pool policy for staging/review and synthesis. No credentials.')
+param ttsRuntimePolicy object = {
+  apiVersion: '2024-12-01-preview'
+  format: 'wav'
+  styleHostA: ''
+  styleHostB: ''
+  concurrency: 6
+  maxRetries: 4
+  backoffBaseSeconds: '0.5'
+  backoffMaxSeconds: '20.0'
+  backoffJitter: '0.25'
+  requestTimeoutSeconds: '180'
+}
+
+var ttsRuntimeEnvironment = [
+  {
+    name: 'AZURE_OPENAI_TTS_API_VERSION'
+    value: ttsRuntimePolicy.apiVersion
+  }
+  {
+    name: 'AZURE_OPENAI_TTS_FORMAT'
+    value: ttsRuntimePolicy.format
+  }
+  {
+    name: 'AZURE_OPENAI_TTS_STYLE_HOST_A'
+    value: ttsRuntimePolicy.styleHostA
+  }
+  {
+    name: 'AZURE_OPENAI_TTS_STYLE_HOST_B'
+    value: ttsRuntimePolicy.styleHostB
+  }
+  {
+    name: 'PODCASTER_TTS_CONCURRENCY'
+    value: string(ttsRuntimePolicy.concurrency)
+  }
+  {
+    name: 'PODCASTER_TTS_MAX_RETRIES'
+    value: string(ttsRuntimePolicy.maxRetries)
+  }
+  {
+    name: 'PODCASTER_TTS_BACKOFF_BASE_SECONDS'
+    value: string(ttsRuntimePolicy.backoffBaseSeconds)
+  }
+  {
+    name: 'PODCASTER_TTS_BACKOFF_MAX_SECONDS'
+    value: string(ttsRuntimePolicy.backoffMaxSeconds)
+  }
+  {
+    name: 'PODCASTER_TTS_BACKOFF_JITTER'
+    value: string(ttsRuntimePolicy.backoffJitter)
+  }
+  {
+    name: 'PODCASTER_TTS_TIMEOUT_S'
+    value: string(ttsRuntimePolicy.requestTimeoutSeconds)
+  }
+]
 
 @description('Container Apps managed environment name.')
 param containerAppsEnvName string = '${baseName}-cae'
@@ -107,10 +175,12 @@ param synthesisJobName string = '${baseName}-synth'
 param videoJobName string = '${baseName}-video'
 
 @description('Queue-triggered provider distribution Container Apps Job name.')
-param distributionJobName string = '${baseName}-distribution'
+@maxLength(32)
+param distributionJobName string = '${take(baseName, 27)}-dist'
 
 @description('Scheduled reconciliation notifier Container Apps Job name.')
-param distributionSchedulerJobName string = '${baseName}-distribution-scheduler'
+@maxLength(32)
+param distributionSchedulerJobName string = '${take(baseName, 25)}-dsched'
 
 @description('Queue-triggered scale-out recorder Container Apps Job name (#552/#565).')
 param videoRecorderJobName string = '${baseName}-recorder'
@@ -157,8 +227,18 @@ param containerRegistryServer string = ''
 @description('Deploy the HTTP API app for /api/generate (#131).')
 param deployApiApp bool = true
 
+@allowed([
+  'inactive'
+  'active'
+])
+@description('API recovery boundary desired state. Production release workflow requires explicit protected configuration.')
+param recoveryOperatorState string = 'inactive'
+
 @description('HTTP API container image (#131).')
 param apiImage string = 'mcr.microsoft.com/k8se/quickstart:latest'
+
+@description('Optionally pass existing YouTube OAuth credentials to API read-only legacy status readback. Does not enable provider mutations.')
+param publicationStatusYoutubeReadbackEnabled bool = false
 
 @description('Spotify show ID for auto-publish (#182). Empty disables publishing.')
 param spotifyShowId string = ''
@@ -242,6 +322,12 @@ param uiAuthSecret string = ''
 @description('Deploy VNet + private endpoints for ACA ↔ Storage connectivity. Requires environment recreation if enabling on an existing deployment (VNet integration is a create-time-only setting).')
 param deployVnet bool = false
 
+@description('Existing externally managed ACA subnet NSG resource ID. Preserve the current binding on redeployment; empty only for a subnet without an NSG.')
+param acaSubnetNetworkSecurityGroupId string = ''
+
+@description('Existing externally managed private-endpoint subnet NSG resource ID. Preserve the current binding on redeployment.')
+param peSubnetNetworkSecurityGroupId string = ''
+
 @allowed([
   'Enabled'
   'Disabled'
@@ -261,6 +347,12 @@ var hasDeploymentPrincipalObjectId = !empty(deploymentPrincipalObjectId)
 var openAiCustomSubDomain = toLower(openAiAccountName)
 var openAiEndpoint = 'https://${openAiCustomSubDomain}.openai.azure.com/'
 var acrLoginServer = deployAcr ? '${toLower(acrName)}.azurecr.io' : containerRegistryServer
+var recoveryVaultName = 'podrv${uniqueString(resourceGroup().id, 'recovery')}'
+
+// Existing only: bootstrap and post-owner-secret RBAC are separate deployments.
+resource recoveryIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
+  name: '${baseName}-api-recovery-id'
+}
 // Guard: deployVnet=true requires private-only Storage access (#675).
 // Keep this relationship explicit until Bicep assertions are stable enough to enforce it.
 var _storageVnetContractSatisfied = !(deployVnet && storagePublicNetworkAccess == 'Enabled')
@@ -276,6 +368,8 @@ module network 'modules/network.bicep' = if (deployVnet) {
     vnetName: '${baseName}-vnet'
     storageAccountId: storage.id
     storageAccountName: storage.name
+    acaSubnetNetworkSecurityGroupId: acaSubnetNetworkSecurityGroupId
+    peSubnetNetworkSecurityGroupId: peSubnetNetworkSecurityGroupId
   }
 }
 
@@ -439,9 +533,10 @@ module aca 'modules/aca.bicep' = {
     containerRegistryServer: acrLoginServer
     openAiEndpoint: openAiEndpoint
     ttsDeploymentName: ttsDeploymentName
-    chatDeploymentName: chatDeploymentName
+    chatDeploymentName: chatRuntimeDeploymentName
     ttsVoiceHostA: ttsVoiceHostA
     ttsVoiceHostB: ttsVoiceHostB
+    ttsRuntimeEnvironment: ttsRuntimeEnvironment
     podcasterApiKey: podcasterApiKey
     spotifyPublishEnabled: spotifyPublishEnabled
     spotifyShowId: spotifyShowId
@@ -517,6 +612,18 @@ module acaDistribution 'modules/aca-distribution.bicep' = {
     distributionImage: synthesisImage
     containerRegistryServer: acrLoginServer
     providerMutationEnabled: distributionWorkerProviderMutationEnabled
+    spotifySessionCookieDc: spotifySessionCookieDc
+    spotifySessionCookieKey: spotifySessionCookieKey
+    spotifyShowId: spotifyShowId
+    spotifyVideoAllowLivePublish: spotifyVideoAllowLivePublish
+    spotifyVideoPublishMode: spotifyVideoPublishMode
+    videoYoutubeEnabled: videoYoutubeEnabled
+    videoYoutubeCategoryId: videoYoutubeCategoryId
+    videoYoutubePrivacy: videoYoutubePrivacy
+    videoYoutubePlaylistId: videoYoutubePlaylistId
+    videoYoutubeClientId: videoYoutubeClientId
+    videoYoutubeClientSecret: videoYoutubeClientSecret
+    videoYoutubeRefreshToken: videoYoutubeRefreshToken
   }
   dependsOn: [
     artifactContainer
@@ -627,15 +734,28 @@ module api 'modules/api.bicep' = if (deployApiApp) {
     baseName: baseName
     identityId: aca.outputs.jobIdentityResourceId
     identityClientId: aca.outputs.jobIdentityClientId
+    recoveryOperatorState: recoveryOperatorState
+    recoveryIdentityId: recoveryOperatorState == 'active' ? recoveryIdentity.id : ''
+    recoveryIdentityClientId: recoveryOperatorState == 'active' ? recoveryIdentity.properties.clientId : ''
+    recoveryOperatorSecretUri: recoveryOperatorState == 'active' ? 'https://${recoveryVaultName}${environment().suffixes.keyvaultDns}/secrets/video-recovery-operator-key' : ''
     storageAccountName: storage.name
     storageContainerName: storageContainerName
     synthesisQueueName: synthesisQueueName
     podcasterApiKey: podcasterApiKey
     apiImage: apiImage
+    publicationStatusYoutubeReadbackEnabled: publicationStatusYoutubeReadbackEnabled
+    videoYoutubeClientId: videoYoutubeClientId
+    videoYoutubeClientSecret: videoYoutubeClientSecret
+    videoYoutubeRefreshToken: videoYoutubeRefreshToken
     containerRegistryServer: acrLoginServer
     corsOrigins: deployUiApp ? 'https://${uiAppName}.${aca.outputs.defaultDomain}' : ''
     openAiEndpoint: openAiEndpoint
-    chatDeploymentName: chatDeploymentName
+    ttsDeploymentName: ttsDeploymentName
+    ttsVoiceHostA: ttsVoiceHostA
+    ttsVoiceHostB: ttsVoiceHostB
+    ttsRuntimeEnvironment: ttsRuntimeEnvironment
+    chatDeploymentName: chatRuntimeDeploymentName
+    groundingMode: groundingMode
     spotifyPublishEnabled: spotifyPublishEnabled
     spotifyShowId: spotifyShowId
     spotifyClientId: spotifyClientId

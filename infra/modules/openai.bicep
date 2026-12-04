@@ -46,7 +46,7 @@ param chatDeploymentName string
 param chatModelSkuName string = 'GlobalStandard'
 
 @description('Provisioned capacity for the chat model deployment.')
-param chatModelCapacity int = 10
+param chatModelCapacity int = 50
 
 @description('Synthesis job managed-identity principal that receives Cognitive Services OpenAI User.')
 param synthesisJobPrincipalId string
@@ -95,6 +95,8 @@ resource ttsDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10
     capacity: ttsModelCapacity
   }
   properties: {
+    raiPolicyName: 'Microsoft.DefaultV2'
+    versionUpgradeOption: 'OnceNewDefaultVersionAvailable'
     model: {
       format: 'OpenAI'
       name: ttsModelName
@@ -111,6 +113,8 @@ resource chatDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-1
     capacity: chatModelCapacity
   }
   properties: {
+    raiPolicyName: 'Microsoft.DefaultV2'
+    versionUpgradeOption: 'OnceNewDefaultVersionAvailable'
     model: {
       format: 'OpenAI'
       name: chatModelName
