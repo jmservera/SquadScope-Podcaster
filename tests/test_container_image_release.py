@@ -19,6 +19,7 @@ finally:
     sys.path.remove(str(INFRA))
 
 http_health = release.require_http_health
+revision_health = release.core.require_api_health
 SOURCE = "e" * 40
 REQUESTED = {
     target: f"{release.core.REGISTRY}/"
@@ -168,6 +169,96 @@ def test_failed_ui_health_never_certifies_release(monkeypatch, capsys):
     with pytest.raises(RuntimeError, match="UI smoke failed"):
         run(arm)
     assert '"milestone": "complete"' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("target", ["api", "ui"])
+@pytest.mark.parametrize("failure", [None, "traffic", "http"])
+def test_candidate_traffic_precedes_http_and_failures_stop_release(
+    monkeypatch, capsys, target, failure
+):
+    arm = Arm()
+    clock = [0]
+    events = []
+    polls = {"api": 0, "ui": 0}
+    for app in ("api", "ui"):
+        arm.state[app]["properties"]["configuration"]["ingress"] = {
+            "fqdn": f"{app}.test.azurecontainerapps.io"
+        }
+
+    def revisions(args):
+        app = args[-1].removeprefix(release.core.PREFIX)
+        polls[app] += 1
+        ready = app != target or (polls[app] > 1 and failure != "traffic")
+        events.append((app, "candidate-traffic" if ready else "old-traffic"))
+        return [
+            {
+                "name": app + suffix,
+                "properties": {
+                    "active": True,
+                    "healthState": "Healthy",
+                    "provisioningState": "Provisioned",
+                    "trafficWeight": weight,
+                    "template": {"containers": [{"image": image}]},
+                },
+            }
+            for suffix, weight, image in (
+                ("-old", 0 if ready else 100, next(iter(release.baseline_images()[app]))),
+                ("-healthy", 100 if ready else 0, REQUESTED[app]),
+            )
+        ]
+
+    class Response:
+        def __init__(self, app):
+            self.status = 503 if app == target and failure == "http" else 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size):
+            return b"health response"
+
+    class Opener:
+        def open(self, url, timeout):
+            app = url.split("://")[1].split(".")[0]
+            events.append((app, "http", url))
+            return Response(app)
+
+    monkeypatch.setattr(release.core, "require_api_health", revision_health)
+    monkeypatch.setattr(release.core, "cli_json", revisions)
+    monkeypatch.setattr(release, "require_http_health", http_health)
+    monkeypatch.setattr(release.urllib.request, "build_opener", lambda *args: Opener())
+    monkeypatch.setattr(release.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        release.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    )
+
+    if failure:
+        message = "100% traffic revision" if failure == "traffic" else "HTTP smoke deadline"
+        with pytest.raises(RuntimeError, match=message):
+            run(arm)
+    else:
+        run(arm)
+    output = capsys.readouterr().out
+    assert ('"milestone": "complete"' in output) == (failure is None)
+    assert (target, "old-traffic") in events
+    http_events = [event for event in events if event[:2] == (target, "http")]
+    if failure == "traffic":
+        assert not http_events
+    else:
+        candidate_index = events.index((target, "candidate-traffic"))
+        assert events.index((target, "old-traffic")) < candidate_index
+        assert http_events
+        assert all(events.index(event) > candidate_index for event in http_events)
+        paths = ("/healthz",) if target == "api" else ("/", "/env-config.js")
+        if failure is None:
+            assert [event[2] for event in http_events] == [
+                f"https://{target}.test.azurecontainerapps.io{path}" for path in paths
+            ]
+    if target == "api" and failure:
+        assert not any(event[0] == "ui" for event in events)
 
 
 def test_source_mismatch_fails_before_azure_auth(monkeypatch):

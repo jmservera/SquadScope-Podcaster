@@ -115,8 +115,8 @@ def release(arm, requested, source, apply=False, sleep=time.sleep):
         print(json.dumps(core.evidence(observed, milestone="updated", target=target)), flush=True)
     revisions = {}
     for target in ("api", "ui"):
-        require_http_health(expected[target], target)
         revisions[target] = core.require_api_health(requested[target], target)
+        require_http_health(expected[target], target)
     final = arm.snapshots()
     core.require_unchanged(expected, final)
     for target, revision in revisions.items():
