@@ -84,7 +84,7 @@ jobs:
         env:
           DOCKERFILE: ${{ inputs.dockerfile }}
           BUILD_CONTEXT: ${{ inputs.build_context }}
-        run: docker build -f "$DOCKERFILE" -t "$IMAGE_REF" "$BUILD_CONTEXT"
+        run: docker build --pull -f "$DOCKERFILE" -t "$IMAGE_REF" "$BUILD_CONTEXT"
 
       - name: Scan image before push (Trivy)
         if: steps.gate.outputs.approved == 'true'

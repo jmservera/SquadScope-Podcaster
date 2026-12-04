@@ -258,7 +258,7 @@ jobs:
           persist-credentials: false
 
       - name: Build synthesis image
-        run: docker build -f Containerfile -t podcaster-synthesis:ci .
+        run: docker build --pull -f Containerfile -t podcaster-synthesis:ci .
 
       - name: Verify ffmpeg/ffprobe are baked in
         run: |
@@ -297,7 +297,7 @@ jobs:
           severity: HIGH,CRITICAL
 
       - name: Build API image
-        run: docker build -f Containerfile.api -t podcaster-api:ci .
+        run: docker build --pull -f Containerfile.api -t podcaster-api:ci .
 
       - name: Verify API image runs as non-root and imports the server
         run: |
@@ -331,7 +331,24 @@ jobs:
           severity: HIGH,CRITICAL
 
       - name: Build UI image
-        run: docker build -f ui/Dockerfile -t podcaster-ui:ci ui/
+        run: docker build --pull -f ui/Dockerfile -t podcaster-ui:ci ui/
+
+      - name: Verify installed NGINX fixes CVE-2026-123633
+        run: |
+          docker run --rm --network none --read-only --entrypoint nginx \
+            podcaster-ui:ci -v 2>&1 |
+            python3 -c '
+          import re
+          import sys
+          output = sys.stdin.read()
+          match = re.fullmatch(r"nginx version: nginx/(\d+)\.(\d+)\.(\d+)\s*", output)
+          assert match, "Unrecognized NGINX version output"
+          version = tuple(map(int, match.groups()))
+          assert version >= (1, 31, 9) or (1, 30, 7) <= version < (1, 31, 0), (
+              f"CVE-2026-123633: unpatched upstream NGINX {version}"
+          )
+          print(output.strip())
+          '
 
       - name: Verify UI image serves content and runs as non-root
         run: |

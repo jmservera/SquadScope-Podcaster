@@ -5,6 +5,7 @@
 .venv/
 .python_packages/
 .pytest_cache/
+.test-artifacts*/
 .ralph/
 .squad/
 .copilot/
