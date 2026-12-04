@@ -309,6 +309,29 @@ jobs:
           docker run --rm --entrypoint python podcaster-api:ci \
             -c "import podcaster.api, podcaster.validation, podcaster.jobs"
 
+      - name: Verify the API container serves healthy HTTP responses
+        run: |
+          cid="$(docker run -d --network none podcaster-api:ci)"
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          docker exec "$cid" python -c '
+          import json
+          import time
+          import urllib.error
+          import urllib.request
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          deadline = time.monotonic() + 60
+          while time.monotonic() < deadline:
+              try:
+                  with opener.open("http://127.0.0.1:8000/healthz", timeout=5) as response:
+                      assert response.status == 200
+                      assert json.load(response) == {"status": "healthy"}
+                      break
+              except (urllib.error.URLError, TimeoutError, ConnectionError):
+                  time.sleep(1)
+          else:
+              raise SystemExit("API container did not serve a healthy HTTP response")
+          '
+
       - name: Scan API image for vulnerabilities (Trivy)
         # aquasecurity/trivy-action v0.36.0
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25

@@ -18,6 +18,7 @@ try:
 finally:
     sys.path.remove(str(INFRA))
 
+http_health = release.require_http_health
 SOURCE = "e" * 40
 REQUESTED = {
     target: f"{release.core.REGISTRY}/"
@@ -191,3 +192,34 @@ def test_source_mismatch_fails_before_azure_auth(monkeypatch):
     with pytest.raises(SystemExit) as error:
         release.main()
     assert error.value.code == 2
+
+
+def test_http_readiness_retries_connection_reset_without_weakening_success(monkeypatch):
+    calls = []
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size):
+            return b'{"status":"ok"}'
+
+    class Opener:
+        def open(self, url, timeout):
+            calls.append(url)
+            if len(calls) == 1:
+                raise ConnectionResetError("startup transport reset")
+            return Response()
+
+    monkeypatch.setattr(release.urllib.request, "build_opener", lambda *args: Opener())
+    monkeypatch.setattr(release.time, "sleep", lambda _: None)
+    resource = {
+        "properties": {"configuration": {"ingress": {"fqdn": "api.test.azurecontainerapps.io"}}}
+    }
+    http_health(resource, "api")
+    assert calls == ["https://api.test.azurecontainerapps.io/healthz"] * 2

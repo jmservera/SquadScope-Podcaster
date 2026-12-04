@@ -50,7 +50,7 @@ def require_http_health(resource, target):
                         break
                     if response.status == 200 and body:
                         break
-            except (urllib.error.URLError, TimeoutError):
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
                 pass
             time.sleep(min(5, max(0, deadline - time.monotonic())))
         else:
@@ -167,7 +167,7 @@ def main():
             args.source_commit,
             args.apply,
         )
-    except (RuntimeError, KeyError, ValueError, urllib.error.URLError) as error:
+    except (RuntimeError, KeyError, ValueError, urllib.error.URLError, ConnectionError) as error:
         print(
             json.dumps(
                 {

@@ -18,6 +18,8 @@ dependencies = [
     "azure-storage-queue>=12.10,<13",
     "cryptography>=50.0.0,<51",
     "fastapi>=0.115,<1",
+    # FastAPI native telemetry still uses the pre-1.46 positional logger API.
+    "opentelemetry-api<1.46",
     "pydantic>=2,<3",
     "PyJWT>=2.7,<3",
     "pyyaml>=6.0,<7",
